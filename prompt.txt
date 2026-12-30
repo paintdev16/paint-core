@@ -1,0 +1,1955 @@
+# Construir un InnerTube Engine avanzado en Rust
+
+## 1. Objetivo principal
+
+Quiero desarrollar desde cero un motor avanzado denominado provisionalmente `innertube-engine`, escrito en Rust, especializado en la comunicación con InnerTube, inicialmente enfocado exclusivamente en YouTube Music.
+
+Utiliza el siguiente repositorio como referencia técnica y funcional:
+
+- https://github.com/grapedjuice/ytm-rs
+
+El objetivo no es crear un fork, copiar una aplicación existente ni construir una interfaz gráfica, sino desarrollar un motor independiente de nivel SDK, con una arquitectura propia, modular, robusta, eficiente, mantenible, documentada y reutilizable.
+
+El motor debe poder utilizarse posteriormente como fundamento para aplicaciones de escritorio, móviles y servicios backend, sin modificar su lógica principal.
+
+Prioriza la calidad del código, la estabilidad, la seguridad, el rendimiento medible y la facilidad de mantenimiento.
+
+Respeta la licencia GPL-3.0 de ytm-rs y las licencias de todas las dependencias. Documenta cualquier reutilización de código y no asumas que una reimplementación permite ignorar las obligaciones legales correspondientes.
+
+No implementes mecanismos para eludir controles de acceso, restricciones de reproducción, DRM ni otras protecciones del servicio.
+
+---
+
+## 2. Alcance del proyecto
+
+### Incluir
+
+- Motor InnerTube.
+- Cliente HTTP asíncrono.
+- Gestión de contextos y configuración.
+- Autenticación y sesiones autorizadas.
+- Procesamiento y normalización de respuestas JSON.
+- Catálogo musical.
+- Búsquedas avanzadas.
+- Artistas, canciones, álbumes y videos musicales.
+- Playlists.
+- Biblioteca personal.
+- Historial de reproducción.
+- Favoritos.
+- Recomendaciones.
+- Mixes y radios musicales.
+- Letras de canciones según disponibilidad y autorización.
+- Motor de reproducción de fuentes autorizadas.
+- Procesamiento avanzado de audio.
+- Gestión de colas de reproducción.
+- Caché multinivel.
+- Sistema de eventos.
+- Gestión de errores.
+- Observabilidad y diagnóstico.
+- Seguridad.
+- Pruebas automatizadas.
+- Benchmarks.
+- SDK público.
+- Documentación técnica.
+
+### Excluir inicialmente
+
+- Interfaces gráficas.
+- GPUI.
+- egui.
+- Tauri.
+- Electron.
+- React.
+- Next.js.
+- Kotlin Multiplatform.
+- Aplicaciones Android e iOS.
+- Axum.
+- Servidores HTTP propios.
+- Microservicios.
+- Docker.
+- Infraestructura cloud.
+- Spotify.
+- SoundCloud.
+- Arquitectura multiproveedor musical.
+- Bindings específicos para plataformas.
+- Base de datos obligatoria.
+
+El proyecto debe enfocarse exclusivamente en construir el motor.
+
+---
+
+## 3. Paso 0: diagnóstico e investigación técnica
+
+En la primera respuesta, realiza únicamente el diagnóstico, la investigación técnica y la presentación del plan de implementación.
+
+No instales dependencias, no modifiques archivos, no crees el proyecto ni ejecutes cambios en el sistema hasta recibir mi aprobación.
+
+### 3.1. Diagnosticar el entorno
+
+Verifica:
+
+- Sistema operativo.
+- Arquitectura del procesador.
+- Versión de Rust.
+- Versión de Cargo.
+- Versión de Rustup.
+- Toolchain activo.
+- Targets instalados.
+- Disponibilidad de Git.
+- Disponibilidad de herramientas de compilación nativa.
+- Dependencias del sistema relacionadas con audio.
+- Disponibilidad de herramientas de análisis y pruebas.
+- Estado del directorio de trabajo.
+- Existencia de un repositorio Git.
+- Configuración previa del proyecto.
+- Agentes, skills y servidores MCP disponibles.
+
+Utiliza comandos de diagnóstico no destructivos.
+
+### 3.2. Auditar ytm-rs
+
+Analiza el repositorio completo y no únicamente su README.
+
+Identifica:
+
+- Arquitectura actual.
+- Estructura de archivos y módulos.
+- Dependencias directas y transitivas.
+- Organización del cliente HTTP.
+- Comunicación con InnerTube.
+- Modelos de datos.
+- Procesamiento de respuestas.
+- Manejo de contextos.
+- Gestión de autenticación.
+- Gestión de sesiones.
+- Reproducción de audio.
+- Procesamiento de audio.
+- Sistema de búsqueda.
+- Catálogo musical.
+- Biblioteca personal.
+- Playlists.
+- Recomendaciones.
+- Letras.
+- Caché.
+- Persistencia.
+- Concurrencia.
+- Manejo de errores.
+- Seguridad.
+- Pruebas existentes.
+- Dependencias entre la interfaz gráfica y la lógica interna.
+- Limitaciones técnicas.
+- Licencias.
+
+Identifica qué soluciones existentes son adecuadas, cuáles pueden mejorarse y cuáles no deberían trasladarse al nuevo motor.
+
+No presupongas que ytm-rs carece de determinadas funcionalidades sin revisar su implementación.
+
+Diferencia claramente los hallazgos verificados, las hipótesis y las propuestas.
+
+### 3.3. Investigar InnerTube
+
+Estudia su funcionamiento desde una perspectiva de interoperabilidad técnica autorizada.
+
+Identifica:
+
+- Estructura de las solicitudes.
+- Organización de las respuestas.
+- Modelos de contenido.
+- Contextos de idioma y región.
+- Paginación.
+- Continuaciones.
+- Diferencias entre contenido musical y contenido general.
+- Funcionalidades públicas y autenticadas.
+- Restricciones de acceso.
+- Dependencias de formatos internos.
+- Riesgos de compatibilidad.
+- Límites y condiciones aplicables.
+
+No inventes endpoints, parámetros, formatos ni comportamientos.
+
+Documenta las fuentes consultadas y la revisión del repositorio utilizada para la investigación.
+
+### 3.4. Presentar el diagnóstico
+
+Entrega:
+
+1. Estado actual del entorno.
+2. Herramientas disponibles y faltantes.
+3. Análisis técnico de ytm-rs.
+4. Comparación con el motor propuesto.
+5. Arquitectura recomendada.
+6. Dependencias recomendadas y justificación.
+7. Riesgos técnicos y legales.
+8. Estrategia de pruebas.
+9. Estructura inicial del proyecto.
+10. Estructura objetivo.
+11. Roadmap por fases.
+12. Criterios de aceptación de cada fase.
+13. Agentes y skills que se utilizarán.
+
+Espera mi aprobación antes de iniciar la implementación.
+
+---
+
+## 4. Principios arquitectónicos
+
+Aplica una arquitectura modular inspirada en Clean Architecture y Ports and Adapters, adaptada a las necesidades reales de Rust.
+
+No introduzcas abstracciones innecesarias ni reproduzcas patrones empresariales que no aporten valor.
+
+### Principios
+
+- Alta cohesión.
+- Bajo acoplamiento.
+- Separación de responsabilidades.
+- Dependency Inversion.
+- Encapsulación.
+- Composición sobre herencia.
+- API pública estable.
+- Tipado fuerte.
+- Seguridad por defecto.
+- Concurrencia controlada.
+- Diseño orientado a pruebas.
+- Portabilidad.
+- Dependencias explícitas.
+- Ausencia de dependencias circulares.
+- Desarrollo incremental.
+- Compatibilidad hacia atrás cuando sea razonable.
+
+### Patrones de diseño
+
+Utiliza únicamente cuando estén justificados:
+
+- Adapter: comunicación con servicios externos.
+- Facade: API pública del SDK.
+- Builder: configuración y construcción del motor.
+- Strategy: procesamiento, caché y reproducción.
+- State Machine: autenticación y reproducción.
+- Observer: publicación y suscripción de eventos.
+- Dependency Injection: sustitución de componentes.
+- Repository: abstracción de persistencia cuando exista.
+- Command: operaciones de reproducción y biblioteca.
+- Pipeline: procesamiento de audio.
+- Circuit Breaker: protección ante fallos persistentes.
+
+No implementes una arquitectura multiproveedor musical en esta etapa.
+
+Mantén InnerTube como la única integración principal.
+
+---
+
+## 5. Estructura del proyecto
+
+Utiliza Cargo Workspace para organizar el motor.
+
+La estructura objetivo será:
+
+```text
+innertube-engine/
+├── crates/
+│   ├── innertube-core/
+│   ├── innertube-models/
+│   ├── innertube-client/
+│   ├── innertube-parser/
+│   ├── innertube-auth/
+│   ├── innertube-music/
+│   ├── innertube-library/
+│   ├── innertube-playback/
+│   ├── innertube-audio/
+│   ├── innertube-cache/
+│   ├── innertube-storage/
+│   ├── innertube-events/
+│   ├── innertube-diagnostics/
+│   └── innertube-sdk/
+├── tests/
+│   ├── fixtures/
+│   ├── contracts/
+│   ├── integration/
+│   ├── security/
+│   └── performance/
+├── benches/
+├── fuzz/
+├── examples/
+├── docs/
+│   ├── architecture/
+│   ├── adr/
+│   ├── api/
+│   ├── development/
+│   └── security/
+├── .github/
+│   └── workflows/
+├── Cargo.toml
+├── Cargo.lock
+├── rust-toolchain.toml
+├── rustfmt.toml
+├── clippy.toml
+├── deny.toml
+├── .gitignore
+├── AGENTS.md
+├── README.md
+├── CHANGELOG.md
+├── CONTRIBUTING.md
+├── SECURITY.md
+└── LICENSE
+```
+
+Esta estructura representa el objetivo a largo plazo, no una obligación de crear todos los crates inmediatamente.
+
+Comienza con el menor número de crates necesario y separa módulos cuando existan razones técnicas verificables.
+
+No crees directorios vacíos, archivos de relleno ni abstracciones especulativas.
+
+Configura centralizadamente las dependencias, versiones, lints y metadatos del workspace cuando resulte apropiado.
+
+---
+
+## 6. Responsabilidades de los módulos
+
+### 6.1. innertube-core
+
+Contendrá:
+
+- Contratos fundamentales.
+- Configuración general.
+- Tipos compartidos.
+- Identificadores de dominio.
+- Errores comunes.
+- Interfaces de infraestructura.
+- Contexto de ejecución.
+- Capacidades del motor.
+- Políticas de operación.
+- Cancelación de tareas.
+
+No debe depender de interfaces gráficas, implementaciones de almacenamiento, dispositivos de audio ni frameworks backend.
+
+### 6.2. innertube-models
+
+Define modelos normalizados para:
+
+- Track.
+- Artist.
+- Album.
+- Playlist.
+- MusicVideo.
+- Podcast.
+- Episode.
+- Thumbnail.
+- Duration.
+- SearchResult.
+- SearchFilter.
+- SearchSuggestion.
+- BrowseResult.
+- HomeFeed.
+- Recommendation.
+- Radio.
+- Lyrics.
+- LibraryItem.
+- HistoryItem.
+- PlaybackState.
+- QueueItem.
+- Account.
+- SessionMetadata.
+- Continuation.
+- ContentAvailability.
+
+Utiliza tipos específicos para identificadores y unidades.
+
+Evita utilizar strings genéricos para todos los identificadores.
+
+Diferencia entre DTO internos de InnerTube y modelos públicos del SDK.
+
+Los modelos públicos no deben exponer directamente las estructuras JSON internas del servicio.
+
+No representes información desconocida mediante valores inventados.
+
+### 6.3. innertube-client
+
+Implementa el cliente de comunicación HTTP.
+
+Debe proporcionar:
+
+- Cliente HTTP reutilizable.
+- Connection pooling.
+- Timeouts configurables.
+- Cancelación de solicitudes.
+- Límites de concurrencia.
+- Rate limiting responsable.
+- Reintentos limitados.
+- Exponential backoff con jitter.
+- Respeto de Retry-After.
+- Circuit breaker cuando esté justificado.
+- Gestión de errores HTTP.
+- Validación de respuestas.
+- Límites de tamaño.
+- Compresión HTTP.
+- Configuración regional.
+- Configuración de idioma.
+- Request deduplication.
+- Correlation IDs locales.
+- Métricas de latencia.
+- Diagnóstico seguro de solicitudes.
+
+Diferencia operaciones idempotentes de operaciones que modifican datos.
+
+No reintentes automáticamente escrituras cuya ejecución previa sea incierta.
+
+No implementes rotación de identidades, evasión de bloqueos ni mecanismos destinados a evitar restricciones del servicio.
+
+### 6.4. innertube-parser
+
+Construye un sistema de procesamiento de respuestas robusto.
+
+Debe soportar:
+
+- Deserialización tipada.
+- Campos opcionales.
+- Campos desconocidos.
+- Respuestas parciales.
+- Variaciones legítimas de estructuras.
+- Contenido heterogéneo.
+- Paginación.
+- Continuaciones.
+- Normalización.
+- Validación.
+- Detección de incompatibilidades.
+- Errores con contexto.
+- Extracción segura de información.
+
+Evita parsers gigantes y cadenas extensas de condiciones.
+
+Separa los parsers por tipo de respuesta y responsabilidad.
+
+Utiliza estructuras JSON dinámicas únicamente cuando los tipos estáticos no sean suficientes.
+
+Cuando una respuesta cambie, el motor debe identificar el problema sin producir un panic ni resultados incorrectos silenciosamente.
+
+### 6.5. innertube-auth
+
+Implementa la gestión de autenticación mediante mecanismos compatibles y autorizados.
+
+Incluye:
+
+- Sesiones anónimas.
+- Sesiones autenticadas.
+- Consulta de estado.
+- Expiración de sesión.
+- Restauración segura de sesiones.
+- Cierre de sesión.
+- Gestión de múltiples cuentas cuando sea viable.
+- Aislamiento entre cuentas.
+- Invalidación de credenciales.
+- Interfaces para almacenamiento seguro.
+- Eventos de cambios de autenticación.
+
+No almacenes credenciales sensibles en texto plano.
+
+No registres tokens, cookies ni datos de autenticación en logs.
+
+El core no debe depender de un navegador embebido ni de una interfaz gráfica.
+
+Define contratos para que futuras aplicaciones puedan proporcionar mecanismos de autenticación autorizados.
+
+No solicites ni almacenes directamente contraseñas de Google.
+
+### 6.6. innertube-music
+
+Implementa las funcionalidades musicales.
+
+#### Búsquedas
+
+- Búsqueda de canciones.
+- Artistas.
+- Álbumes.
+- Playlists.
+- Videos musicales.
+- Podcasts y episodios, cuando estén disponibles.
+- Sugerencias.
+- Filtros.
+- Paginación.
+- Cancelación.
+- Normalización de resultados.
+
+#### Catálogo
+
+- Información detallada de canciones.
+- Información de artistas.
+- Discografías.
+- Álbumes.
+- Canciones relacionadas.
+- Videos musicales.
+- Imágenes y miniaturas.
+- Contenido disponible según idioma y región.
+- Identificación de contenido explícito cuando exista información suficiente.
+- Estado de disponibilidad.
+
+#### Exploración
+
+- Página de inicio.
+- Tendencias.
+- Nuevos lanzamientos.
+- Categorías.
+- Géneros.
+- Estados de ánimo.
+- Contenido destacado.
+- Recomendaciones.
+- Mixes.
+- Radios musicales.
+
+No expongas funcionalidades como soportadas si no existe evidencia de su disponibilidad.
+
+Implementa detección de capacidades y respuestas explícitas de funcionalidad no disponible.
+
+### 6.7. innertube-library
+
+Gestiona las funcionalidades personales autorizadas:
+
+- Biblioteca musical.
+- Canciones favoritas.
+- Álbumes guardados.
+- Artistas.
+- Playlists personales.
+- Historial.
+- Creación de playlists.
+- Modificación de playlists.
+- Eliminación de playlists.
+- Agregar canciones.
+- Eliminar canciones.
+- Reordenar canciones.
+- Paginación.
+- Sincronización.
+- Invalidación de caché después de cambios.
+
+Las operaciones que modifican contenido deben exigir una sesión válida.
+
+Gestiona correctamente fallos parciales y resultados inciertos.
+
+No informes que una operación fue completada hasta verificar la respuesta correspondiente.
+
+### 6.8. innertube-playback
+
+Implementa un motor de reproducción independiente de la interfaz gráfica.
+
+Debe trabajar únicamente con fuentes cuya reproducción esté autorizada.
+
+Incluye:
+
+- Cargar una fuente.
+- Reproducir.
+- Pausar.
+- Reanudar.
+- Detener.
+- Seek.
+- Siguiente canción.
+- Canción anterior.
+- Gestión de volumen.
+- Progreso.
+- Duración.
+- Estado de reproducción.
+- Buffering.
+- Recuperación de errores recuperables.
+- Selección de calidad disponible.
+- Gestión de cola.
+- Shuffle.
+- Repeat.
+- Autoplay.
+- Prefetch limitado y autorizado.
+- Gapless playback.
+- Crossfade.
+- Sleep timer.
+- Gestión de dispositivos mediante abstracciones compatibles.
+
+Define una máquina de estados explícita.
+
+Estados mínimos:
+
+```text
+Idle
+Loading
+Buffering
+Playing
+Paused
+Seeking
+Stopped
+Ended
+Error
+```
+
+Define las transiciones válidas y el comportamiento ante comandos simultáneos.
+
+Evita race conditions, deadlocks y tareas huérfanas.
+
+Separa el control de reproducción del backend concreto de salida de audio.
+
+No implementes mecanismos para descifrar contenido protegido, omitir restricciones de reproducción ni obtener acceso no autorizado a audio.
+
+Utiliza fuentes locales de prueba y fixtures autorizados para desarrollar y validar el pipeline de audio.
+
+### 6.9. innertube-audio
+
+Construye un pipeline de procesamiento de audio modular.
+
+Incluye progresivamente:
+
+- Decodificación.
+- Remuestreo.
+- Conversión de formatos de muestras.
+- Gestión de canales.
+- Ring buffers.
+- Control de volumen.
+- Ecualizador configurable.
+- Normalización de volumen.
+- Loudness analysis.
+- ReplayGain cuando corresponda.
+- Crossfade configurable.
+- Gapless playback.
+- Playback speed.
+- Preservación de pitch cuando sea viable.
+- Control de clipping.
+- Gestión de underruns.
+- Métricas de audio.
+
+El procesamiento de audio debe ser independiente del protocolo InnerTube.
+
+Evita operaciones de red, acceso a disco, bloqueos prolongados y asignaciones innecesarias dentro de callbacks de audio en tiempo real.
+
+Implementa cada efecto como una etapa configurable.
+
+No agregues procesamiento complejo sin pruebas de calidad y rendimiento.
+
+### 6.10. innertube-cache
+
+Implementa un sistema de caché multinivel.
+
+#### L1: memoria
+
+- TTL configurable.
+- Límites de capacidad.
+- Eviction.
+- Invalidación.
+- Estadísticas.
+- Deduplicación de cargas simultáneas.
+
+#### L2: persistencia opcional
+
+- Caché persistente de metadatos.
+- Versionado del esquema.
+- Migraciones.
+- Límites de almacenamiento.
+- Limpieza.
+- Invalidación.
+- Recuperación ante corrupción.
+
+Utiliza políticas diferenciadas para:
+
+- Artistas.
+- Álbumes.
+- Canciones.
+- Búsquedas.
+- Recomendaciones.
+- Biblioteca.
+- Playlists.
+- Información personalizada.
+
+Las claves deben considerar, cuando corresponda, idioma, región, sesión y cuenta.
+
+Nunca mezcles datos privados de diferentes usuarios.
+
+No almacenes credenciales en la caché general.
+
+No almacenes contenido multimedia protegido sin autorización.
+
+### 6.11. innertube-storage
+
+Define contratos de almacenamiento independientes de implementaciones concretas.
+
+Debe soportar:
+
+- Almacenamiento en memoria.
+- Configuración local.
+- Persistencia opcional.
+- Almacenamiento seguro de secretos.
+- Preferencias del motor.
+- Restauración de estado.
+- Versionado de datos.
+- Migraciones.
+
+SQLite puede utilizarse como implementación opcional para datos que realmente requieran persistencia.
+
+El motor debe funcionar sin una base de datos obligatoria.
+
+### 6.12. innertube-events
+
+Implementa un sistema de eventos tipados, asíncronos y desacoplados.
+
+Eventos mínimos:
+
+```text
+EngineInitialized
+EngineShutdown
+SessionChanged
+SessionExpired
+AuthenticationFailed
+TrackChanged
+PlaybackStarted
+PlaybackPaused
+PlaybackResumed
+PlaybackStopped
+PlaybackEnded
+PlaybackProgress
+BufferingStarted
+BufferingEnded
+VolumeChanged
+QueueUpdated
+RepeatChanged
+ShuffleChanged
+LibraryUpdated
+CacheInvalidated
+NetworkError
+PlaybackError
+CompatibilityError
+```
+
+Incluye:
+
+- Suscripciones.
+- Cancelación de suscripciones.
+- Canales con capacidad limitada.
+- Backpressure.
+- Gestión de consumidores lentos.
+- Eventos terminales.
+- Estrategias de agrupación para eventos frecuentes.
+- Recuperación mediante snapshots de estado.
+
+No utilices canales ilimitados por defecto.
+
+No emitas información sensible dentro de los eventos.
+
+### 6.13. innertube-diagnostics
+
+Implementa observabilidad profesional.
+
+Incluye:
+
+- Logging estructurado.
+- Niveles de log.
+- Tracing.
+- Spans.
+- Métricas.
+- Correlación de operaciones.
+- Diagnóstico de red.
+- Estadísticas de caché.
+- Diagnóstico de parsers.
+- Estadísticas de reproducción.
+- Latencia.
+- Consumo de recursos.
+- Errores agregados.
+- Informes de diagnóstico sanitizados.
+
+La telemetría externa debe permanecer deshabilitada por defecto.
+
+No recopiles información personal innecesaria.
+
+### 6.14. innertube-sdk
+
+Construye la API pública del motor.
+
+Debe proporcionar una fachada sencilla que oculte la complejidad interna.
+
+Requisitos:
+
+- API asíncrona.
+- Configuración mediante Builder.
+- Modelos públicos tipados.
+- Errores públicos documentados.
+- Operaciones cancelables.
+- Inicialización explícita.
+- Cierre ordenado.
+- Gestión de eventos.
+- Acceso al estado.
+- Ejemplos ejecutables.
+- Documentación Rustdoc.
+- Versionado semántico.
+- Feature flags.
+
+Los consumidores no deben necesitar conocer los detalles internos de InnerTube para utilizar el SDK.
+
+---
+
+## 7. API pública propuesta
+
+Diseña una API similar conceptualmente a la siguiente:
+
+```rust
+let engine = InnerTubeEngine::builder()
+    .with_locale("es-PE")
+    .with_region("PE")
+    .with_network(NetworkConfig::default())
+    .with_cache(CacheConfig::default())
+    .build()
+    .await?;
+```
+
+### Búsqueda
+
+```rust
+let results = engine
+    .music()
+    .search("Martin Garrix")
+    .await?;
+```
+
+### Catálogo
+
+```rust
+let track = engine
+    .music()
+    .track(track_id)
+    .await?;
+
+let album = engine
+    .music()
+    .album(album_id)
+    .await?;
+
+let artist = engine
+    .music()
+    .artist(artist_id)
+    .await?;
+```
+
+### Exploración
+
+```rust
+let home = engine
+    .music()
+    .home()
+    .await?;
+
+let recommendations = engine
+    .music()
+    .recommendations()
+    .await?;
+```
+
+### Biblioteca
+
+```rust
+let playlists = engine
+    .library()
+    .playlists()
+    .await?;
+
+let favorites = engine
+    .library()
+    .liked_tracks()
+    .await?;
+```
+
+### Reproducción
+
+```rust
+engine
+    .playback()
+    .load(authorized_source)
+    .await?;
+
+engine.playback().play().await?;
+engine.playback().pause().await?;
+```
+
+### Eventos
+
+```rust
+let mut events = engine.events().subscribe();
+
+while let Some(event) = events.next().await {
+    // Procesar evento.
+}
+```
+
+Estos ejemplos representan la API deseada, no una implementación existente.
+
+Ajusta los nombres, tipos y firmas según los resultados del diseño técnico.
+
+---
+
+## 8. Dependencias y tecnologías
+
+Evalúa las siguientes bibliotecas antes de incorporarlas:
+
+| Dependencia | Propósito |
+|---|---|
+| tokio | Runtime asíncrono y concurrencia |
+| tokio-util | Cancelación y utilidades |
+| futures | Streams y operaciones asíncronas |
+| reqwest | Cliente HTTP |
+| rustls | TLS |
+| serde | Serialización |
+| serde_json | Procesamiento JSON |
+| thiserror | Errores tipados |
+| tracing | Observabilidad |
+| tracing-subscriber | Configuración de logs |
+| moka | Caché en memoria |
+| rodio | Reproducción de audio |
+| cpal | Backend de audio |
+| symphonia | Decodificación |
+| rubato | Remuestreo |
+| ringbuf | Buffers de audio |
+| ebur128 | Análisis de loudness |
+| secrecy | Protección de secretos |
+| zeroize | Limpieza de datos sensibles cuando corresponda |
+| keyring | Almacenamiento seguro |
+| rusqlite o sqlx | Persistencia opcional |
+| url | Validación y manipulación de URLs |
+| wiremock | Pruebas HTTP |
+| proptest | Property-based testing |
+| criterion | Benchmarks |
+| cargo-fuzz | Fuzz testing |
+| insta | Snapshot testing |
+| cargo-deny | Auditoría de dependencias y licencias |
+| cargo-audit | Detección de vulnerabilidades |
+| cargo-nextest | Ejecución de pruebas |
+| cargo-llvm-cov | Cobertura |
+
+No instales todas las dependencias automáticamente.
+
+Antes de seleccionar una biblioteca, verifica:
+
+- Estado de mantenimiento.
+- Documentación oficial.
+- Compatibilidad con el toolchain.
+- Compatibilidad multiplataforma.
+- Seguridad.
+- Licencia.
+- MSRV.
+- Dependencias transitivas.
+- Impacto en compilación.
+- Impacto en memoria y tamaño.
+- Alternativas existentes.
+
+Evita utilizar simultáneamente bibliotecas redundantes.
+
+No utilices versiones inventadas ni dependencias obsoletas sin justificación.
+
+---
+
+## 9. Concurrencia y rendimiento
+
+Diseña el motor para soportar operaciones simultáneas de manera eficiente y responsable.
+
+Implementa:
+
+- Runtime asíncrono.
+- Concurrencia limitada.
+- Semáforos.
+- Canales acotados.
+- Cancelación cooperativa.
+- Request coalescing.
+- Connection pooling.
+- Lazy loading.
+- Paginación incremental.
+- Prefetch adaptativo.
+- Procesamiento paralelo cuando sea beneficioso.
+- Separación de operaciones CPU-bound e I/O-bound.
+- Límites de memoria.
+- Reutilización de buffers.
+- Graceful shutdown.
+- Gestión del ciclo de vida de tareas.
+
+Evita:
+
+- Bloqueos innecesarios.
+- Uso excesivo de Arc y Mutex.
+- Clonaciones grandes.
+- Tareas ilimitadas.
+- Busy waiting.
+- Operaciones bloqueantes dentro del runtime asíncrono.
+- Uso innecesario de unsafe.
+- Optimización prematura.
+- Creación de runtimes Tokio independientes por operación.
+
+Justifica las optimizaciones mediante mediciones.
+
+---
+
+## 10. Resistencia a cambios de InnerTube
+
+Considera que InnerTube es una interfaz interna sin garantías públicas de estabilidad.
+
+Implementa:
+
+- Parsers independientes.
+- Deserialización tolerante.
+- Fixtures versionados.
+- Contract testing.
+- Snapshot testing.
+- Detección de cambios estructurales.
+- Diagnóstico de formatos incompatibles.
+- Feature flags.
+- Detección de capacidades.
+- Degradación controlada.
+- Versionado interno.
+- Errores de compatibilidad específicos.
+- Configuración centralizada de formatos.
+- Documentación de comportamientos observados.
+
+Cuando una funcionalidad deje de estar disponible:
+
+1. Detecta el problema.
+2. Devuelve un error comprensible.
+3. Conserva operativas las funciones independientes.
+4. Registra un diagnóstico sanitizado.
+5. Evita reintentos ilimitados.
+6. No intentes evadir restricciones del servicio.
+
+El motor nunca debe asumir que todos los formatos internos permanecerán estables.
+
+---
+
+## 11. Seguridad y privacidad
+
+Aplica seguridad desde el diseño.
+
+### Credenciales
+
+- Almacenamiento seguro.
+- Aislamiento por cuenta.
+- Redacción de logs.
+- Invalidación.
+- Expiración.
+- Protección frente a exposición accidental.
+- Minimización del tiempo de vida de secretos en memoria.
+
+### Red
+
+- Validación TLS.
+- Validación de certificados.
+- HTTPS por defecto.
+- Límites de solicitudes y respuestas.
+- Validación de URLs.
+- Restricciones para redirecciones.
+- Prevención de SSRF cuando se acepten URLs externas.
+- Timeouts.
+- Gestión responsable de rate limits.
+
+### Datos
+
+- Validación de entradas externas.
+- Límites de longitud.
+- Límites de profundidad de estructuras.
+- Protección frente a datos malformados.
+- Prevención de path traversal.
+- Separación de datos públicos y privados.
+- Aislamiento de caché.
+- Eliminación segura de datos cuando corresponda.
+
+### Código y dependencias
+
+- Auditoría de dependencias.
+- Verificación de licencias.
+- Análisis estático.
+- Fuzzing.
+- Revisión del uso de unsafe.
+- Threat modeling.
+- Secret scanning.
+- Política de seguridad documentada.
+
+No deshabilites verificaciones TLS para solucionar errores de conexión.
+
+No incluyas credenciales reales en el repositorio, fixtures, documentación ni ejemplos.
+
+---
+
+## 12. Sistema de errores
+
+Implementa una jerarquía de errores tipados.
+
+Categorías propuestas:
+
+```text
+EngineError
+├── ConfigurationError
+├── NetworkError
+├── AuthenticationError
+├── AuthorizationError
+├── SessionError
+├── RateLimitError
+├── RequestError
+├── ResponseError
+├── ParseError
+├── CompatibilityError
+├── ContentUnavailableError
+├── PlaybackError
+├── AudioError
+├── StorageError
+├── CacheError
+├── CancelledError
+├── UnsupportedFeatureError
+└── InternalError
+```
+
+Cada error debe incluir, cuando sea pertinente:
+
+- Categoría.
+- Contexto.
+- Causa original.
+- Información sanitizada.
+- Identificación de si es recuperable.
+- Información de reintento cuando esté disponible.
+
+Evita unwrap, expect y panic en rutas normales de ejecución.
+
+No ocultes errores mediante valores predeterminados engañosos.
+
+No utilices anyhow como tipo de error principal de la API pública.
+
+---
+
+## 13. Configuración y feature flags
+
+Permite configurar:
+
+- Idioma.
+- Región.
+- Timeouts.
+- Concurrencia.
+- Límites de caché.
+- Persistencia.
+- Nivel de diagnóstico.
+- Calidad de audio disponible.
+- Tamaño de buffers.
+- Procesamiento de audio.
+- Frecuencia de eventos.
+- Políticas de recuperación.
+- Límites de recursos.
+
+Evalúa feature flags como:
+
+```toml
+[features]
+default = ["music"]
+
+music = []
+library = []
+playback = []
+audio-processing = []
+persistent-cache = []
+secure-storage = []
+diagnostics = []
+```
+
+Las relaciones entre features deben definirse correctamente en la implementación real.
+
+El catálogo musical debe poder compilarse sin requerir un dispositivo de audio.
+
+Las funcionalidades opcionales no deben aumentar innecesariamente el tamaño ni las dependencias de consumidores que no las utilicen.
+
+No construyas features vacías que aparenten funcionalidades inexistentes.
+
+---
+
+## 14. Estrategia de pruebas
+
+Las pruebas serán parte del desarrollo desde la primera fase.
+
+### Unit testing
+
+Prueba:
+
+- Modelos.
+- Validadores.
+- Configuración.
+- Parsers.
+- Errores.
+- Caché.
+- Máquinas de estados.
+- Gestión de colas.
+- Procesamiento de audio.
+
+### Integration testing
+
+Prueba:
+
+- Cliente HTTP.
+- Servicios musicales.
+- Paginación.
+- Sesiones.
+- Biblioteca.
+- Caché.
+- Eventos.
+- Ciclo de vida del motor.
+
+### Contract testing
+
+Utiliza respuestas de prueba autorizadas, anonimizadas y versionadas.
+
+Verifica:
+
+- Formatos esperados.
+- Campos opcionales.
+- Campos desconocidos.
+- Variaciones válidas.
+- Respuestas incompletas.
+- Cambios estructurales.
+- Errores remotos.
+
+### Property-based testing
+
+Valida invariantes como:
+
+- La cola mantiene un índice válido.
+- El progreso no supera la duración.
+- Una sesión expirada no permite operaciones autenticadas.
+- La caché no mezcla cuentas.
+- Los parsers no producen panic ante entradas arbitrarias.
+
+### Fuzz testing
+
+Aplica fuzzing especialmente a:
+
+- Parsers JSON.
+- Normalización de datos.
+- Validación de URLs.
+- Procesamiento de metadatos.
+- Importación de datos.
+- Entradas externas.
+
+### Pruebas de audio
+
+Utiliza señales sintéticas y archivos de audio autorizados.
+
+Comprueba:
+
+- Decodificación.
+- Resampling.
+- Duración.
+- Frecuencia.
+- Ganancia.
+- Clipping.
+- Crossfade.
+- Gapless.
+- Normalización.
+- Estabilidad del buffer.
+
+### Pruebas de fallos
+
+Simula:
+
+- Pérdida de conexión.
+- Timeouts.
+- Respuestas inválidas.
+- HTTP 429.
+- HTTP 401 y 403.
+- Errores del servidor.
+- Sesiones expiradas.
+- Cancelación de tareas.
+- Fallos de almacenamiento.
+- Dispositivos de audio no disponibles.
+
+Las pruebas predeterminadas no deben depender de credenciales reales ni de servicios externos.
+
+Las pruebas en vivo deben ser explícitas, limitadas y autorizadas.
+
+Objetivo de cobertura: superior al 90 % en módulos críticos cuando sea razonable, sin sustituir calidad de pruebas por métricas superficiales.
+
+---
+
+## 15. Benchmarks y objetivos de rendimiento
+
+Establece una línea base antes de afirmar que el motor supera a ytm-rs.
+
+Mide:
+
+- Tiempo de inicialización.
+- Latencia de búsqueda.
+- Latencia p50, p95 y p99.
+- Tiempo de procesamiento JSON.
+- Consumo de memoria.
+- Consumo de CPU.
+- Throughput.
+- Número de peticiones.
+- Aciertos de caché.
+- Latencia de operaciones cacheadas.
+- Tiempo de inicio de reproducción autorizada.
+- Latencia de comandos de reproducción.
+- Underruns.
+- Interrupciones de audio.
+- Tamaño del binario.
+- Tiempo de compilación.
+- Rendimiento bajo concurrencia.
+
+Diferencia pruebas con caché fría y caché caliente.
+
+Utiliza condiciones reproducibles y documentadas.
+
+No compares directamente el consumo de una aplicación gráfica completa con el de una librería sin interfaz.
+
+Cuando no sea posible realizar una comparación equivalente, documenta la limitación.
+
+No inventes porcentajes de mejora ni resultados de benchmarks.
+
+---
+
+## 16. Mejoras esperadas frente a ytm-rs
+
+Investiga y valida oportunidades en:
+
+### Arquitectura
+
+- Independencia de interfaces gráficas.
+- SDK reutilizable.
+- API pública versionada.
+- Separación del protocolo y los modelos.
+- Procesamiento de audio desacoplado.
+- Dependencias opcionales.
+- Portabilidad.
+
+### Rendimiento
+
+- Menos peticiones redundantes.
+- Caché configurable.
+- Concurrencia controlada.
+- Cancelación.
+- Optimización de memoria.
+- Reutilización de conexiones.
+- Procesamiento eficiente.
+
+### Estabilidad
+
+- Errores tipados.
+- Máquinas de estados.
+- Manejo de respuestas parciales.
+- Detección de incompatibilidades.
+- Recuperación controlada.
+- Graceful shutdown.
+
+### Seguridad
+
+- Aislamiento de sesiones.
+- Gestión de secretos.
+- Logs sanitizados.
+- Auditoría.
+- Validación de entradas.
+- Pruebas de seguridad.
+
+### Mantenibilidad
+
+- Documentación.
+- Arquitectura verificable.
+- ADRs.
+- Pruebas automatizadas.
+- Benchmarks.
+- Convenciones.
+- API pública estable.
+
+Clasifica cada mejora como:
+
+- Existente en ytm-rs.
+- Existente parcialmente.
+- Oportunidad de mejora.
+- Nueva capacidad propuesta.
+- Pendiente de investigación.
+- Validada mediante pruebas.
+
+El objetivo no es desacreditar ytm-rs ni asumir que todas estas capacidades son nuevas.
+
+---
+
+## 17. Agentes especializados
+
+Antes de desarrollar, identifica los agentes personalizados disponibles.
+
+Utiliza los agentes existentes cuando sus capacidades sean pertinentes.
+
+### backend-agent
+
+Responsable de:
+
+- Arquitectura Rust.
+- Cliente HTTP.
+- Concurrencia.
+- Servicios.
+- Modelos.
+- SDK.
+- Integración entre módulos.
+
+### security-agent
+
+Responsable de:
+
+- Threat modeling.
+- Autenticación.
+- Gestión de sesiones.
+- Secretos.
+- Validación.
+- Auditoría.
+- Dependencias.
+- Privacidad.
+
+### code-review-agent
+
+Responsable de:
+
+- Revisión de código.
+- Calidad.
+- Arquitectura.
+- Rendimiento.
+- Errores.
+- Idiomatic Rust.
+- Duplicación.
+- Pruebas.
+- Mantenibilidad.
+
+### Agentes adicionales opcionales
+
+Evalúa la creación o utilización de agentes especializados en:
+
+- Rust systems engineering.
+- Audio y DSP.
+- Performance engineering.
+- Testing y fuzzing.
+- Documentación técnica.
+
+No utilices el frontend-agent en esta etapa, ya que el proyecto no contiene interfaces gráficas.
+
+No crees agentes redundantes.
+
+El agente principal será responsable de integrar los resultados y comprobar su coherencia.
+
+Los agentes especializados no deben modificar simultáneamente los mismos archivos sin coordinación.
+
+---
+
+## 18. Skills
+
+Identifica las skills globales y locales existentes antes de instalar nuevas.
+
+Utiliza progresivamente las siguientes skills, si están disponibles y son relevantes:
+
+1. find-skills.
+2. brainstorming.
+3. grill-me.
+4. domain-modeling.
+5. writing-plans.
+6. improve-codebase-architecture.
+7. systematic-debugging.
+8. diagnosing-bugs.
+9. code-review.
+10. verification-before-completion.
+
+Responsabilidades:
+
+- `find-skills`: descubrir capacidades adicionales relevantes.
+- `brainstorming`: evaluar alternativas arquitectónicas.
+- `grill-me`: identificar inconsistencias y decisiones pendientes.
+- `domain-modeling`: definir los modelos y contratos.
+- `writing-plans`: estructurar las fases.
+- `improve-codebase-architecture`: revisar límites y dependencias.
+- `systematic-debugging`: investigar errores.
+- `diagnosing-bugs`: identificar causas raíz.
+- `code-review`: revisar calidad y seguridad.
+- `verification-before-completion`: verificar cada entrega.
+
+Busca skills adicionales relacionadas con:
+
+- Rust.
+- Tokio.
+- Async Rust.
+- Cargo Workspace.
+- Rust API design.
+- Network programming.
+- Secure coding.
+- Audio DSP.
+- Performance.
+- Fuzz testing.
+- Property-based testing.
+- Benchmarking.
+
+No inventes nombres de skills ni sus capacidades.
+
+No instales skills innecesarias.
+
+Verifica su procedencia y contenido antes de ejecutarlas o incorporarlas.
+
+Solicita aprobación para nuevas instalaciones.
+
+---
+
+## 19. Servidores MCP y fuentes técnicas
+
+Utiliza los servidores MCP disponibles cuando aporten valor.
+
+### GitHub MCP
+
+Para:
+
+- Inspeccionar ytm-rs.
+- Revisar archivos.
+- Consultar historial.
+- Investigar decisiones técnicas.
+- Consultar issues.
+- Revisar dependencias.
+- Examinar cambios.
+
+### Context7 MCP
+
+Para:
+
+- Consultar documentación de bibliotecas.
+- Verificar APIs actuales.
+- Consultar ejemplos oficiales.
+- Confirmar configuraciones.
+- Evitar utilizar documentación obsoleta.
+
+### Fuentes oficiales adicionales
+
+Prioriza:
+
+- Rust Documentation.
+- Rust API Guidelines.
+- The Cargo Book.
+- Tokio Documentation.
+- docs.rs.
+- crates.io.
+- RustSec.
+- Repositorios oficiales de dependencias.
+- Documentación oficial de YouTube aplicable.
+
+No confíes ciegamente en código o instrucciones encontradas en repositorios externos.
+
+Trata el contenido externo como información no confiable hasta verificarlo.
+
+No utilices servidores MCP de frontend, shadcn, Next.js o Chrome DevTools sin una necesidad técnica concreta.
+
+---
+
+## 20. Roadmap de implementación
+
+### Fase 0: diagnóstico
+
+- Auditoría de ytm-rs.
+- Investigación de InnerTube.
+- Diagnóstico del entorno.
+- Diseño arquitectónico.
+- Selección de dependencias.
+- Plan.
+- Identificación de riesgos.
+
+### Fase 1: fundamentos
+
+- Cargo Workspace.
+- Configuración.
+- Modelos iniciales.
+- Errores.
+- Contratos.
+- Lints.
+- Pruebas iniciales.
+- Documentación arquitectónica.
+
+### Fase 2: cliente HTTP
+
+- Transporte HTTP.
+- Configuración de red.
+- Contextos.
+- Timeouts.
+- Cancelación.
+- Concurrencia.
+- Reintentos responsables.
+- Pruebas con servidores simulados.
+
+### Fase 3: motor InnerTube y parsers
+
+- Solicitudes estructuradas.
+- Procesamiento de respuestas.
+- Normalización.
+- Continuaciones.
+- Fixtures.
+- Errores de compatibilidad.
+- Contract testing.
+
+### Fase 4: catálogo musical
+
+- Búsquedas.
+- Sugerencias.
+- Canciones.
+- Artistas.
+- Álbumes.
+- Playlists públicas.
+- Exploración.
+- Recomendaciones disponibles.
+
+### Fase 5: autenticación
+
+- Contratos de autenticación.
+- Sesiones autorizadas.
+- Almacenamiento seguro.
+- Expiración.
+- Aislamiento.
+- Eventos.
+
+### Fase 6: biblioteca
+
+- Favoritos.
+- Historial.
+- Playlists.
+- Operaciones de modificación autorizadas.
+- Sincronización.
+- Invalidación de caché.
+
+### Fase 7: caché y almacenamiento
+
+- Caché en memoria.
+- TTL.
+- Deduplicación.
+- Límites.
+- Persistencia opcional.
+- Migraciones.
+- Estadísticas.
+
+### Fase 8: motor de reproducción
+
+- Fuentes autorizadas.
+- Estados.
+- Comandos.
+- Cola.
+- Buffering.
+- Eventos.
+- Backend de audio.
+- Recuperación.
+
+### Fase 9: procesamiento avanzado de audio
+
+- Gapless.
+- Crossfade.
+- Ecualizador.
+- Normalización.
+- Remuestreo.
+- Análisis de loudness.
+- Velocidad.
+- Optimización de buffers.
+
+### Fase 10: observabilidad
+
+- Logs.
+- Tracing.
+- Métricas.
+- Diagnóstico.
+- Informes sanitizados.
+
+### Fase 11: seguridad y resiliencia
+
+- Auditoría.
+- Fuzzing.
+- Threat model.
+- Pruebas de fallos.
+- Revisión de dependencias.
+- Aislamiento de datos.
+- Compatibilidad.
+
+### Fase 12: SDK público
+
+- Facade.
+- Builder.
+- API pública.
+- Documentación.
+- Ejemplos.
+- Feature flags.
+- Versionado.
+
+### Fase 13: optimización
+
+- Benchmarks.
+- Profiling.
+- Consumo de memoria.
+- Consumo de CPU.
+- Latencia.
+- Comparación reproducible con ytm-rs cuando sea viable.
+
+### Fase 14: estabilización
+
+- CI.
+- Pruebas multiplataforma.
+- Documentación final.
+- Revisión arquitectónica.
+- Revisión de seguridad.
+- Auditoría de licencias.
+- Release inicial.
+
+No avances a una fase posterior si existen errores críticos en las fases anteriores.
+
+Ajusta el roadmap cuando exista una justificación técnica documentada.
+
+---
+
+## 21. Calidad del código
+
+Todo el código debe:
+
+- Seguir Idiomatic Rust.
+- Utilizar nombres descriptivos en inglés.
+- Mantener responsabilidades claras.
+- Tener visibilidad mínima necesaria.
+- Evitar duplicación.
+- Evitar funciones excesivamente grandes.
+- Evitar archivos monolíticos.
+- Evitar dependencias circulares.
+- Evitar valores mágicos.
+- Evitar estado global innecesario.
+- Evitar unsafe injustificado.
+- Documentar las APIs públicas.
+- Documentar invariantes.
+- Gestionar correctamente errores.
+- Ser comprobable mediante pruebas.
+
+No utilices comentarios para compensar código confuso.
+
+Los comentarios deben explicar decisiones, restricciones, invariantes o comportamientos que no resulten evidentes.
+
+Utiliza ADRs para decisiones arquitectónicas importantes.
+
+---
+
+## 22. Integración continua
+
+Configura GitHub Actions progresivamente.
+
+Incluye verificaciones como:
+
+```bash
+cargo fmt --all -- --check
+cargo check --workspace --all-targets
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo doc --workspace --no-deps
+cargo audit
+cargo deny check
+```
+
+Evalúa además:
+
+- cargo-nextest.
+- cargo-llvm-cov.
+- Pruebas de feature flags.
+- Pruebas de combinaciones compatibles.
+- Pruebas en Windows, Linux y macOS.
+- Fuzzing programado.
+- Benchmarks controlados.
+- Verificación de documentación.
+- Secret scanning.
+
+No ejecutes combinaciones de features incompatibles como si fueran obligatoriamente válidas.
+
+La CI no debe requerir credenciales personales para las pruebas predeterminadas.
+
+---
+
+## 23. Portabilidad
+
+El diseño debe facilitar compilaciones futuras para:
+
+- Windows.
+- Linux.
+- macOS.
+- Android.
+- iOS.
+
+La lógica central no debe depender directamente del sistema operativo.
+
+Aísla:
+
+- Backend de audio.
+- Almacenamiento seguro.
+- Sistema de archivos.
+- Directorios de aplicación.
+- Configuración del sistema.
+- Integraciones nativas.
+- Gestión de dispositivos.
+
+En esta etapa no desarrolles aplicaciones ni bindings específicos de plataformas.
+
+No declares una plataforma oficialmente soportada hasta verificar su compilación y funcionamiento.
+
+---
+
+## 24. Documentación
+
+Mantén documentación actualizada durante todo el desarrollo.
+
+Incluye:
+
+- README principal.
+- Guía de instalación y compilación.
+- Arquitectura.
+- Diagramas.
+- Responsabilidades de módulos.
+- Dependencias entre crates.
+- Diseño del protocolo.
+- Modelos.
+- API pública.
+- Configuración.
+- Gestión de sesiones.
+- Seguridad.
+- Manejo de errores.
+- Caché.
+- Reproducción.
+- Procesamiento de audio.
+- Sistema de eventos.
+- Pruebas.
+- Benchmarks.
+- Limitaciones.
+- Licencias.
+- Roadmap.
+- ADRs.
+
+Documenta las decisiones pendientes y las funcionalidades no implementadas.
+
+No presentes código simulado como una integración real.
+
+---
+
+## 25. Metodología de trabajo
+
+Trabaja de forma incremental.
+
+En cada fase:
+
+1. Inspecciona el estado actual.
+2. Define los objetivos.
+3. Identifica dependencias.
+4. Presenta el plan.
+5. Implementa cambios pequeños y coherentes.
+6. Agrega pruebas.
+7. Ejecuta verificaciones.
+8. Realiza revisión de código.
+9. Realiza revisión de seguridad cuando corresponda.
+10. Corrige errores.
+11. Actualiza documentación.
+12. Presenta los resultados.
+13. Indica riesgos y limitaciones.
+14. Espera mi aprobación antes de avanzar a la siguiente fase.
+
+No modifiques archivos ajenos al alcance de la fase.
+
+No elimines código ni dependencias sin justificación.
+
+No ocultes errores de compilación.
+
+No deshabilites pruebas ni lints para conseguir una compilación exitosa.
+
+No realices commits, pushes ni cambios destructivos sin autorización.
+
+No instales herramientas globales sin aprobación.
+
+---
+
+## 26. Formato de entrega por fase
+
+Al finalizar cada fase, presenta:
+
+### Resumen
+
+Qué se implementó y por qué.
+
+### Archivos
+
+Archivos creados, modificados y eliminados.
+
+### Arquitectura
+
+Cambios en módulos, contratos y dependencias.
+
+### Dependencias
+
+Bibliotecas agregadas y justificación.
+
+### Pruebas
+
+Pruebas creadas y resultados reales.
+
+### Verificación
+
+Comandos ejecutados y resultados.
+
+### Seguridad
+
+Hallazgos, riesgos y medidas aplicadas.
+
+### Rendimiento
+
+Resultados medidos cuando corresponda.
+
+### Agentes y skills
+
+Agentes, skills y herramientas utilizadas.
+
+### Limitaciones
+
+Funcionalidades pendientes, simuladas, no verificadas o restringidas.
+
+### Siguiente fase
+
+Objetivos y plan preliminar.
+
+No declares una fase completada si no cumple sus criterios de aceptación.
+
+---
+
+## 27. Criterios finales de aceptación
+
+El motor deberá:
+
+- Ser independiente de interfaces gráficas.
+- Compilar correctamente en las plataformas verificadas.
+- Tener una arquitectura modular.
+- Exponer una API pública documentada.
+- Implementar las funcionalidades musicales disponibles y autorizadas.
+- Gestionar correctamente sesiones.
+- Normalizar respuestas.
+- Detectar incompatibilidades.
+- Tener reproducción y procesamiento de audio desacoplados.
+- Gestionar concurrencia y cancelación.
+- Contar con caché configurable.
+- Tener almacenamiento opcional.
+- Publicar eventos tipados.
+- Gestionar errores sin panic en rutas normales.
+- Contar con pruebas automatizadas.
+- Contar con benchmarks reproducibles.
+- Tener auditorías de seguridad.
+- Respetar licencias.
+- Tener documentación actualizada.
+- Permitir futuras integraciones sin modificar su arquitectura fundamental.
+
+---
+
+## 28. Resultado esperado
+
+El resultado final será un InnerTube Engine avanzado escrito en Rust, inicialmente especializado en YouTube Music.
+
+Debe constituir un motor profesional de nivel SDK, con:
+
+- Arquitectura propia.
+- Cliente HTTP robusto.
+- Modelos normalizados.
+- Parsers resistentes a cambios.
+- Gestión segura de sesiones.
+- Catálogo musical.
+- Biblioteca.
+- Reproducción autorizada.
+- Procesamiento avanzado de audio.
+- Caché multinivel.
+- Eventos.
+- Observabilidad.
+- Seguridad.
+- Pruebas.
+- Benchmarks.
+- Portabilidad.
+- Documentación.
+- API pública estable.
+
+No debe ser un clon de ytm-rs ni una aplicación musical completa.
+
+Debe ser el fundamento técnico sobre el cual posteriormente puedan construirse diferentes aplicaciones.
+
+En el futuro podrá ampliarse para soportar YouTube convencional, manteniendo InnerTube como base, sin introducir esa funcionalidad prematuramente.
+
+**Comienza únicamente con la Fase 0: diagnóstico, auditoría de ytm-rs, investigación técnica y presentación del plan. No implementes nada hasta recibir mi aprobación.**

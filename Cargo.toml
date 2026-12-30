@@ -1,0 +1,55 @@
+[package]
+name = "paint-core"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[features]
+local-playback = ["dep:ebur128", "dep:opus-pure", "dep:rand", "dep:rodio", "dep:shine-rs", "dep:wsola", "rodio/mp3", "rodio/symphonia-aac", "rodio/symphonia-isomp4"]
+native-youtube = ["local-playback", "dep:symphonia", "dep:mpeg2ts-reader", "dep:rquickjs", "dep:jni", "dep:ndk-context", "tokio/time"]
+
+[[example]]
+name = "play_local"
+required-features = ["local-playback"]
+
+[[example]]
+name = "switch_versions"
+required-features = ["local-playback"]
+
+[dependencies]
+base64 = "0.22"
+ebur128 = { version = "0.1.11", optional = true }
+flate2 = "1"
+mpeg2ts-reader = { version = "0.18", optional = true }
+open = "5"
+opus-pure = { version = "0.2.7", optional = true }
+quick-xml = "0.42"
+rand = { version = "0.10", optional = true }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "socks"] }
+ring = "0.17"
+rodio = { version = "0.22.2", default-features = false, features = ["playback", "wav"], optional = true }
+rquickjs = { version = "0.15", optional = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml_ng = "0.10"
+shine-rs = { version = "0.1.6", optional = true }
+symphonia = { version = "0.5.5", default-features = false, features = ["aac", "flac", "isomp4", "mkv", "ogg"], optional = true }
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync"] }
+wsola = { version = "0.3", optional = true }
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = { version = "0.21", optional = true }
+ndk-context = { version = "0.1", optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security_Credentials"] }
+zeroize = "1.9.2"
+
+[dev-dependencies]
+wiremock = "0.6"
+
+[patch.crates-io]
+rquickjs-sys = { path = "vendor/rquickjs-sys" }

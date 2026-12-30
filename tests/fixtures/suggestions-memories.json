@@ -1,0 +1,13 @@
+{"contents":[
+    {"searchSuggestionsSectionRenderer":{"contents":[
+      {"searchSuggestionRenderer":{"suggestion":{"runs":[{"text":"random access memories","bold":true}]},"navigationEndpoint":{"searchEndpoint":{"query":"random access memories"}}}},
+      {"searchSuggestionRenderer":{"suggestion":{"runs":[{"text":"random access memories","bold":true},{"text":" full album"}]},"navigationEndpoint":{"searchEndpoint":{"query":"random access memories full album"}}}},
+      {"searchSuggestionRenderer":{"suggestion":{"runs":[{"text":"daft punk "},{"text":"random access memories","bold":true}]},"navigationEndpoint":{"searchEndpoint":{"query":"daft punk random access memories"}}}},
+      {"searchSuggestionRenderer":{"suggestion":{"runs":[{"text":"random access memories","bold":true},{"text":" daft punk"}]},"navigationEndpoint":{"searchEndpoint":{"query":"random access memories daft punk"}}}},
+      {"searchSuggestionRenderer":{"suggestion":{"runs":[{"text":"random access memories","bold":true},{"text":" drumless edition"}]},"navigationEndpoint":{"searchEndpoint":{"query":"random access memories drumless edition"}}}},
+      {"searchSuggestionRenderer":{"suggestion":{"runs":[{"text":"random access memories","bold":true},{"text":" teaser"}]},"navigationEndpoint":{"searchEndpoint":{"query":"random access memories teaser"}}}}
+    ]}},
+    {"searchSuggestionsSectionRenderer":{"contents":[
+      {"musicResponsiveListItemRenderer":{"flexColumns":[{"musicResponsiveListItemFlexColumnRenderer":{"text":{"runs":[{"text":"Random Access Memories"}]}}},{"musicResponsiveListItemFlexColumnRenderer":{"text":{"runs":[{"text":"Álbum"},{"text":" • "},{"text":"Daft Punk","navigationEndpoint":{"browseEndpoint":{"browseId":"UCRr1xG_2WIDs18a6cIiCxeA","browseEndpointContextSupportedConfigs":{"browseEndpointContextMusicConfig":{"pageType":"MUSIC_PAGE_TYPE_ARTIST"}}}}},{"text":" • "},{"text":"2013"}]}}}],"navigationEndpoint":{"browseEndpoint":{"browseId":"MPREb_K8qWMWVqXGi","browseEndpointContextSupportedConfigs":{"browseEndpointContextMusicConfig":{"pageType":"MUSIC_PAGE_TYPE_ALBUM"}}}}}}
+    ]}}
+]}
