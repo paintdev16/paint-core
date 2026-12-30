@@ -2766,8 +2766,8 @@ async fn playback_service_crossfade_overlaps_two_tracks_in_output_samples() {
         wav
     }
 
-    let wav_a = Arc::new(constant_wav(24_000, 3_200, 8_000)); // ~+0.73, 400 ms
-    let wav_b = Arc::new(constant_wav(-12_000, 3_200, 8_000)); // ~-0.37, 400 ms
+    let wav_a = Arc::new(constant_wav(24_000, 8_000, 8_000)); // ~+0.73, 1000 ms
+    let wav_b = Arc::new(constant_wav(-12_000, 8_000, 8_000)); // ~-0.37, 1000 ms
 
     LocalSet::new()
         .run_until(async {
@@ -2795,7 +2795,8 @@ async fn playback_service_crossfade_overlaps_two_tracks_in_output_samples() {
             service.enqueue(SECOND).await.unwrap();
             wait_for_track_start(&mut samples, &mut events, FIRST).await;
 
-            // Advance into the final 200 ms window so the Actor starts the real crossfade.
+            // Pace consumption near real time (64 frames = 8 ms at 8 kHz) so the Actor
+            // can prefetch SECOND and trigger the crossfade reliably on slower CI runners.
             let mut captured = Vec::new();
             let mut seen_mixed = false;
             timeout(DEADLINE, async {
@@ -2806,7 +2807,7 @@ async fn playback_service_crossfade_overlaps_two_tracks_in_output_samples() {
                             seen_mixed = true;
                         }
                     }
-                    tokio::time::sleep(Duration::from_millis(2)).await;
+                    tokio::time::sleep(Duration::from_millis(8)).await;
                 }
             })
             .await
