@@ -220,6 +220,68 @@ async fn loads_saved_playlists_with_the_session_and_continuation() {
 }
 
 #[tokio::test]
+async fn loads_editable_playlists_and_excludes_system_lists() {
+    let server = MockServer::start().await;
+    let (_sessions, client) = test_client(&server);
+    Mock::given(method("POST"))
+        .and(path("/youtubei/v1/playlist/get_add_to_playlist"))
+        .and(body_partial_json(json!({
+            "videoIds": ["dQw4w9WgXcQ"],
+            "excludeWatchLater": true
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "contents": [{
+                "addToPlaylistRenderer": {
+                    "playlists": [
+                        {
+                            "playlistAddToOptionRenderer": {
+                                "playlistId": "WL",
+                                "title": {"runs": [{"text": "Ver más tarde"}]}
+                            }
+                        },
+                        {
+                            "playlistAddToOptionRenderer": {
+                                "playlistId": "PLown1",
+                                "title": {"runs": [{"text": "Mis favoritas"}]}
+                            }
+                        },
+                        {
+                            "playlistAddToOptionRenderer": {
+                                "playlistId": "PLown1",
+                                "title": {"runs": [{"text": "Mis favoritas"}]}
+                            }
+                        },
+                        {
+                            "playlistAddToOptionRenderer": {
+                                "playlistId": "LM",
+                                "title": {"runs": [{"text": "Me gusta"}]}
+                            }
+                        },
+                        {
+                            "playlistAddToOptionRenderer": {
+                                "playlistId": "PLown2",
+                                "title": {"runs": [{"text": "Viaje"}]}
+                            }
+                        }
+                    ]
+                }
+            }]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let playlists = client.editable_playlists("dQw4w9WgXcQ").await.unwrap();
+    assert_eq!(
+        playlists
+            .iter()
+            .map(|item| (item.browse_id.as_str(), item.title.as_str()))
+            .collect::<Vec<_>>(),
+        [("VLPLown1", "Mis favoritas"), ("VLPLown2", "Viaje")]
+    );
+}
+
+#[tokio::test]
 async fn public_constructor_rejects_loopback_for_account_credentials() {
     let server = MockServer::start().await;
     let (sessions, _) = test_client(&server);

@@ -2707,6 +2707,41 @@ pub unsafe extern "system" fn Java_com_paintcore_NativeBridge_nativeSavedPlaylis
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_com_paintcore_NativeBridge_nativeEditablePlaylists(
+    env: *mut JniEnv,
+    _class: JClass,
+    handle: JLong,
+    video_id: JString,
+) -> JString {
+    let json = catch_json(|| {
+        let Some(sdk) = guard_handle(handle) else {
+            return err_json("closed", "handle inválido");
+        };
+        let auth = match sdk.active_auth_client() {
+            Ok(c) => c,
+            Err((code, msg)) => return err_json(code, msg),
+        };
+        let video_id = match unsafe { read_jstring(env, video_id) } {
+            Ok(v) => v,
+            Err(e) => return err_json("invalid_arg", e),
+        };
+        match sdk.runtime.block_on(auth.editable_playlists(&video_id)) {
+            Ok(playlists) => ok_json(json!({
+                "playlists": playlists.into_iter().map(|p| json!({
+                    "browseId": p.browse_id,
+                    "title": p.title,
+                })).collect::<Vec<_>>(),
+            })),
+            Err(e) => {
+                let (code, msg) = map_auth_error(e);
+                err_json(code, msg)
+            }
+        }
+    });
+    unsafe { write_jstring(env, &json) }
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "system" fn Java_com_paintcore_NativeBridge_nativeCreatePlaylist(
     env: *mut JniEnv,
     _class: JClass,

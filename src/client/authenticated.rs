@@ -397,6 +397,30 @@ impl AuthenticatedClient {
         }
     }
 
+    /// Loads only playlists that the active account can add tracks to via YouTube Music's
+    /// `get_add_to_playlist` endpoint, excluding system lists (`WL`, `LM`, `LL`, `SE`, `SS`).
+    pub async fn editable_playlists(
+        &self,
+        video_id: &str,
+    ) -> Result<Vec<PlaylistSummary>, AuthenticatedError> {
+        if !crate::is_youtube_video_id(video_id) {
+            return Err(Error::InvalidConfig("el videoId no es válido").into());
+        }
+        let response = self
+            .post(
+                "/youtubei/v1/playlist/get_add_to_playlist",
+                json!({
+                    "videoIds": [video_id],
+                    "excludeWatchLater": true,
+                }),
+            )
+            .await?;
+        let mut seen = HashSet::new();
+        let mut playlists = Vec::new();
+        collect_add_to_playlist_options(&response, &mut seen, &mut playlists);
+        Ok(playlists)
+    }
+
     /// Creates a private playlist and returns YouTube Music's confirmed playlist ID.
     pub async fn create_playlist(
         &self,
@@ -1220,6 +1244,38 @@ fn playlist_summary(row: &Value) -> Option<PlaylistSummary> {
         browse_id: browse_id.to_owned(),
         title,
     })
+}
+
+fn collect_add_to_playlist_options(
+    value: &Value,
+    seen: &mut HashSet<String>,
+    out: &mut Vec<PlaylistSummary>,
+) {
+    match value {
+        Value::Object(map) => {
+            if let Some(option) = map.get("playlistAddToOptionRenderer")
+                && let Some(raw_id) = option["playlistId"].as_str()
+                && let Some(clean_id) = public_playlist_id(raw_id)
+                && !matches!(clean_id, "WL" | "LM" | "LL" | "SE" | "SS")
+                && let Some(title) = crate::parser::joined_text(&option["title"])
+                && seen.insert(clean_id.to_owned())
+            {
+                out.push(PlaylistSummary {
+                    browse_id: format!("VL{clean_id}"),
+                    title,
+                });
+            }
+            for child in map.values() {
+                collect_add_to_playlist_options(child, seen, out);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_add_to_playlist_options(item, seen, out);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn explicit_dislike_status(value: &Value, video_id: &str, matched_track: bool) -> Option<bool> {
