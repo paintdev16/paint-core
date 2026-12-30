@@ -31,6 +31,7 @@ mod dash_audio;
 pub mod heatmap;
 #[cfg(feature = "native-youtube")]
 mod hls_audio;
+pub mod home_feed;
 #[cfg(feature = "native-youtube")]
 mod improve_align;
 #[cfg(feature = "native-youtube")]
@@ -89,6 +90,13 @@ pub use client::{
 pub use client::{PersonalRadioContinuation, PersonalRadioPage};
 pub use client::{PlaylistVoting, SearchHistorySuggestion};
 pub use client::{TasteArtist, TasteProfile};
+pub use home_feed::{
+    ForgottenFavoritesConfig, HomeCompositionMode, HomeFeedCache, HomeFeedCacheConfig,
+    HomeFeedCacheKey, HomeFeedChip, HomeFeedItem, HomeFeedPage, HomeFeedRequestToken,
+    HomeFeedSection, HomeRotationConfig, HomeSectionKind, HomeSectionNavigation,
+    HomeSectionPresentation, HomeSectionProvenance, LocalMixConfig, QuickPicksConfig,
+    TimeOfDayBucket,
+};
 pub use listening_stats::{ListeningEvent, ListeningStatsStore, ListeningSummary};
 pub use music_link::{MusicLink, MusicLinkError};
 pub use offline_media::{

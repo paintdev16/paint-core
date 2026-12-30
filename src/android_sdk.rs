@@ -191,6 +191,7 @@ struct AndroidSdk {
     local_sessions: Mutex<SessionManager>,
     auth: Arc<Mutex<Option<ActiveAccount>>>,
     cursors: AuthCursors,
+    home_cache: crate::HomeFeedCache,
     lyrics_offsets: Mutex<crate::LyricsOffsetStore>,
     lyrics_offsets_path: Mutex<Option<PathBuf>>,
     offline_store: Mutex<Option<Arc<OfflineMediaStore>>>,
@@ -237,6 +238,7 @@ impl AndroidSdk {
             local_sessions: Mutex::new(SessionManager::default()),
             auth: Arc::new(Mutex::new(None)),
             cursors: AuthCursors::default(),
+            home_cache: crate::HomeFeedCache::default(),
             lyrics_offsets: Mutex::new(crate::LyricsOffsetStore::new()),
             lyrics_offsets_path: Mutex::new(None),
             offline_store: Mutex::new(None),
@@ -372,6 +374,7 @@ impl AndroidSdk {
         zeroize_bytes(&mut cookie);
         let client = result?;
         self.cursors.clear();
+        self.home_cache.clear();
         *self.auth.lock().unwrap_or_else(PoisonError::into_inner) = Some(ActiveAccount {
             client: Arc::clone(&client),
             account_id: account_id.clone(),
@@ -387,6 +390,7 @@ impl AndroidSdk {
 
     fn sign_out(&self) {
         self.cursors.clear();
+        self.home_cache.clear();
         *self.auth.lock().unwrap_or_else(PoisonError::into_inner) = None;
         self.sessions
             .lock()
@@ -490,6 +494,12 @@ impl AndroidSdk {
     }
 
     fn active_auth_client(&self) -> Result<Arc<AuthenticatedClient>, (&'static str, String)> {
+        self.active_auth_account().map(|(client, _)| client)
+    }
+
+    fn active_auth_account(
+        &self,
+    ) -> Result<(Arc<AuthenticatedClient>, String), (&'static str, String)> {
         self.ensure_open().map_err(|e| ("closed", e))?;
         let sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
         let _lease = sessions.lease().map_err(map_session_error)?;
@@ -497,7 +507,7 @@ impl AndroidSdk {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
-            .map(|a| Arc::clone(&a.client))
+            .map(|a| (Arc::clone(&a.client), a.account_id.clone()))
             .ok_or_else(|| {
                 (
                     "session_anonymous",
@@ -528,14 +538,95 @@ fn map_auth_error(err: AuthenticatedError) -> (&'static str, String) {
 }
 
 fn serialize_home_page(home: &HomePage) -> Value {
-    json!({
-        "sections": home.sections.iter().map(|section| {
+    let rich = crate::HomeFeedPage::from_legacy(home);
+    serialize_home_feed_page(&rich)
+}
+
+fn serialize_home_feed_page(page: &crate::HomeFeedPage) -> Value {
+    let chips: Vec<Value> = page
+        .chips
+        .iter()
+        .map(|chip| {
             json!({
-                "title": section.title,
-                "items": section.rows.iter().map(|row| serialize_catalog_item(&row.hit)).collect::<Vec<_>>(),
+                "id": chip.id,
+                "title": chip.title,
+                "params": chip.params,
+                "browseId": chip.browse_id,
+                "selected": chip.selected,
             })
-        }).collect::<Vec<_>>(),
+        })
+        .collect();
+    let sections: Vec<Value> = page
+        .sections
+        .iter()
+        .map(|section| {
+            let presentation = match section.presentation {
+                crate::HomeSectionPresentation::HorizontalCarousel => "horizontal_carousel",
+                crate::HomeSectionPresentation::VerticalList => "vertical_list",
+                crate::HomeSectionPresentation::Grid => "grid",
+                crate::HomeSectionPresentation::FeaturedCard => "featured_card",
+                crate::HomeSectionPresentation::MultiRowHorizontalList => {
+                    "multi_row_horizontal_list"
+                }
+                crate::HomeSectionPresentation::Unknown => "unknown",
+            };
+            let provenance = match section.provenance {
+                crate::HomeSectionProvenance::Official => "official",
+                crate::HomeSectionProvenance::LocalGenerated => "local_generated",
+            };
+            let navigation = section.navigation.as_ref().map(|nav| {
+                json!({
+                    "browseId": nav.browse_id,
+                    "params": nav.params,
+                    "playlistId": nav.playlist_id,
+                    "label": nav.label,
+                })
+            });
+            let items: Vec<Value> = section
+                .items
+                .iter()
+                .map(|item| {
+                    let mut value = serialize_catalog_item(&item.row.hit);
+                    value["subtitle"] = json!(item.row.subtitle);
+                    value["creditsBrowseId"] = json!(item.row.credits_browse_id);
+                    value["radioAvailable"] = json!(item.radio_available);
+                    value
+                })
+                .collect();
+            json!({
+                "id": section.id,
+                "title": section.title,
+                "subtitle": section.subtitle,
+                "thumbnail": section.thumbnail,
+                "own": section.own,
+                "kind": section.kind.as_str(),
+                "presentation": presentation,
+                "itemsPerColumn": section.items_per_column,
+                "provenance": provenance,
+                "rawRenderer": section.raw_renderer,
+                "navigation": navigation,
+                "items": items,
+            })
+        })
+        .collect();
+    let composition_mode = match page.composition_mode {
+        crate::HomeCompositionMode::Original => "original",
+        crate::HomeCompositionMode::Personalized => "personalized",
+    };
+    json!({
+        "chips": chips,
+        "sections": sections,
+        "continuation": page.continuation,
+        "compositionMode": composition_mode,
+        "stale": page.stale,
     })
+}
+
+fn parse_home_composition_mode(raw: Option<&str>) -> crate::HomeCompositionMode {
+    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("personalized") => crate::HomeCompositionMode::Personalized,
+        _ => crate::HomeCompositionMode::Original,
+    }
 }
 
 fn serialize_library_collection(page: &LibraryCollectionPage, cursors: &AuthCursors) -> Value {
@@ -2591,6 +2682,154 @@ pub unsafe extern "system" fn Java_com_paintcore_NativeBridge_nativeAuthenticate
                 let (code, msg) = map_auth_error(e);
                 err_json(code, msg)
             }
+        }
+    });
+    unsafe { write_jstring(env, &json) }
+}
+
+/// Fetches the authenticated Home Feed with optional filter chip `params`,
+/// composition mode (`"original"` or `"personalized"`), cache control, and deterministic seed.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_com_paintcore_NativeBridge_nativeAuthenticatedHomeFeedFiltered(
+    env: *mut JniEnv,
+    _class: JClass,
+    handle: JLong,
+    params: JString,
+    mode: JString,
+    force_refresh: JBoolean,
+    seed: JLong,
+) -> JString {
+    let json = catch_json(|| {
+        let Some(sdk) = guard_handle(handle) else {
+            return err_json("closed", "handle inválido");
+        };
+        let (auth, account_id) = match sdk.active_auth_account() {
+            Ok(pair) => pair,
+            Err((code, msg)) => return err_json(code, msg),
+        };
+        let params_str = if params.is_null() {
+            None
+        } else {
+            let text = match unsafe { read_jstring(env, params) } {
+                Ok(value) => value,
+                Err(e) => return err_json("invalid_arg", e),
+            };
+            let trimmed = text.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        };
+        let mode_str = if mode.is_null() {
+            None
+        } else {
+            match unsafe { read_jstring(env, mode) } {
+                Ok(value) => Some(value),
+                Err(e) => return err_json("invalid_arg", e),
+            }
+        };
+        let composition_mode = parse_home_composition_mode(mode_str.as_deref());
+        let rotation = crate::HomeRotationConfig {
+            mode: composition_mode,
+            seed: seed as u64,
+            ..Default::default()
+        };
+        let key = crate::HomeFeedCacheKey::new(account_id, params_str.as_deref());
+        let now = std::time::Instant::now();
+        let compose = |base: &crate::HomeFeedPage| {
+            let shown = sdk.home_cache.recently_shown_section_ids();
+            crate::home_feed::compose_home_feed(base, Vec::new(), &shown, &rotation)
+        };
+
+        if force_refresh == 0
+            && let Some(cached) = sdk.home_cache.get(&key, now)
+        {
+            return ok_json(serialize_home_feed_page(&compose(&cached)));
+        }
+
+        let token = sdk.home_cache.begin_request(&key);
+        match sdk
+            .runtime
+            .block_on(auth.home_feed_page(params_str.as_deref(), None))
+        {
+            Ok(page) => {
+                let _ = sdk
+                    .home_cache
+                    .finish_request(&token, page.clone(), std::time::Instant::now());
+                ok_json(serialize_home_feed_page(&compose(&page)))
+            }
+            Err(e) => {
+                if let Some(stale) = sdk.home_cache.get_stale(&key) {
+                    return ok_json(serialize_home_feed_page(&compose(&stale)));
+                }
+                let (code, msg) = map_auth_error(e);
+                err_json(code, msg)
+            }
+        }
+    });
+    unsafe { write_jstring(env, &json) }
+}
+
+/// Loads the next progressive page of the authenticated Home Feed via `continuation`.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_com_paintcore_NativeBridge_nativeAuthenticatedHomeFeedNextPage(
+    env: *mut JniEnv,
+    _class: JClass,
+    handle: JLong,
+    continuation: JString,
+) -> JString {
+    let json = catch_json(|| {
+        let Some(sdk) = guard_handle(handle) else {
+            return err_json("closed", "handle inválido");
+        };
+        let auth = match sdk.active_auth_client() {
+            Ok(c) => c,
+            Err((code, msg)) => return err_json(code, msg),
+        };
+        let token = match unsafe { read_jstring(env, continuation) } {
+            Ok(value) => value,
+            Err(e) => return err_json("invalid_arg", e),
+        };
+        if token.trim().is_empty() {
+            return err_json("invalid_input", "indica un token de continuación");
+        }
+        match sdk
+            .runtime
+            .block_on(auth.home_feed_page(None, Some(token.trim())))
+        {
+            Ok(page) => ok_json(serialize_home_feed_page(&page)),
+            Err(e) => {
+                let (code, msg) = map_auth_error(e);
+                err_json(code, msg)
+            }
+        }
+    });
+    unsafe { write_jstring(env, &json) }
+}
+
+/// Fetches the rich public Home Feed including chips, section metadata, and presentation hints.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_com_paintcore_NativeBridge_nativePublicHomeFeedRich(
+    env: *mut JniEnv,
+    _class: JClass,
+    handle: JLong,
+) -> JString {
+    let json = catch_json(|| {
+        let Some(sdk) = guard_handle(handle) else {
+            return err_json("closed", "handle inválido");
+        };
+        if let Err(error) = sdk.ensure_open() {
+            return err_json("closed", error);
+        }
+        match sdk
+            .runtime
+            .block_on(sdk.client.public_feed(crate::PublicFeed::Home))
+        {
+            Ok(page) => {
+                let legacy = HomePage {
+                    chips: page.chips,
+                    sections: page.sections,
+                };
+                ok_json(serialize_home_page(&legacy))
+            }
+            Err(error) => err_json("catalog", error.to_string()),
         }
     });
     unsafe { write_jstring(env, &json) }

@@ -48,6 +48,12 @@ pub(crate) fn parse_home_page(body: &[u8]) -> Result<(crate::HomePage, Option<St
     home::parse_home_page(body)
 }
 
+pub(crate) fn parse_rich_home_page(
+    body: &[u8],
+) -> Result<(crate::HomeFeedPage, Option<String>), Error> {
+    home::parse_rich_home_page(body)
+}
+
 pub(crate) fn parse_mood_directory(body: &[u8]) -> Result<Vec<crate::MoodGroup>, Error> {
     let response: Value = serde_json::from_slice(body).map_err(|_| Error::Decode)?;
     let (primary, secondary) = browse::browse_sections(&response);

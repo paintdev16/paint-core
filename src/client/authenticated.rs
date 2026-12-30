@@ -348,6 +348,64 @@ impl AuthenticatedClient {
         Ok(home)
     }
 
+    /// Loads a single page of the rich authenticated Home Feed, optionally using
+    /// filter `params` or a `continuation` token for progressive loading.
+    pub async fn home_feed_page(
+        &self,
+        params: Option<&str>,
+        continuation: Option<&str>,
+    ) -> Result<crate::HomeFeedPage, AuthenticatedError> {
+        let response = if let Some(token) = continuation.filter(|t| !t.trim().is_empty()) {
+            self.continue_browse(token).await?
+        } else {
+            let mut body = json!({ "browseId": "FEmusic_home" });
+            if let Some(params) = params.filter(|p| !p.trim().is_empty()) {
+                body["params"] = json!(params);
+            }
+            self.post("/youtubei/v1/browse", body).await?
+        };
+        let (page, _) = crate::parser::parse_rich_home_page(response.to_string().as_bytes())?;
+        Ok(page)
+    }
+
+    /// Loads the full rich authenticated Home Feed including continuations.
+    pub async fn home_feed(
+        &self,
+        params: Option<&str>,
+    ) -> Result<crate::HomeFeedPage, AuthenticatedError> {
+        let mut first_page = json!({ "browseId": "FEmusic_home" });
+        if let Some(params) = params.filter(|p| !p.trim().is_empty()) {
+            first_page["params"] = json!(params);
+        }
+        let (mut home, mut continuation) = crate::parser::parse_rich_home_page(
+            self.post("/youtubei/v1/browse", first_page)
+                .await?
+                .to_string()
+                .as_bytes(),
+        )?;
+        let mut seen = HashSet::new();
+        while let Some(token) = continuation {
+            if seen.len() >= MAX_HOME_PAGES || !seen.insert(token.clone()) {
+                return Err(AuthenticatedError::PlaylistPagination);
+            }
+            let response = self.continue_browse(&token).await?;
+            let (next_page, next) =
+                match crate::parser::parse_rich_home_page(response.to_string().as_bytes()) {
+                    Ok(parsed) => parsed,
+                    Err(Error::Compatibility)
+                        if !home.sections.is_empty() || !home.chips.is_empty() =>
+                    {
+                        break;
+                    }
+                    Err(err) => return Err(err.into()),
+                };
+            home.sections.extend(next_page.sections);
+            continuation = next;
+        }
+        home.continuation = None;
+        Ok(home)
+    }
+
     /// Opens an account browse page in YouTube Music's JSON format.
     pub async fn browse(
         &self,
