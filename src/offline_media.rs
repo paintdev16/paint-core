@@ -368,7 +368,9 @@ impl OfflineMediaStore {
                 expected,
             });
         }
-        file.sync_all().map_err(map_io_error)?;
+        // Do not call sync_all() on a read-only handle: on Windows FlushFileBuffers
+        // requires write access and returns ERROR_ACCESS_DENIED (os error 5).
+        // Writers sync the writable .part file before calling commit_part.
         drop(file);
 
         let file_name = stable_file_name(media_id);

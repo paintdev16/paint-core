@@ -27,6 +27,25 @@ use crate::AuthenticatedClient;
 #[cfg(feature = "native-youtube")]
 use crate::native_source::{AudioCodec, AudioQuality};
 
+#[cfg(feature = "native-youtube")]
+type UrlRefresherSlot = Option<crate::native_range::UrlRefresher>;
+#[cfg(not(feature = "native-youtube"))]
+type UrlRefresherSlot = ();
+
+#[cfg(feature = "native-youtube")]
+async fn try_refresh_url(refresher: &UrlRefresherSlot) -> Option<Url> {
+    if let Some(refresh) = refresher {
+        refresh(io::ErrorKind::PermissionDenied).await
+    } else {
+        None
+    }
+}
+
+#[cfg(not(feature = "native-youtube"))]
+async fn try_refresh_url(_refresher: &UrlRefresherSlot) -> Option<Url> {
+    None
+}
+
 const STATE_FILE: &str = "downloads.json";
 const MAX_STATE_BYTES: u64 = 8 * 1024 * 1024;
 const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(150);
@@ -337,8 +356,12 @@ impl DownloadManager {
         request: DownloadRequest,
     ) -> Result<DownloadItemSnapshot, OfflineMediaError> {
         validate_media_id(&request.media_id)?;
-        if let DownloadSource::DirectUrl { ref url } = request.source {
-            validate_direct_url(url)?;
+        match request.source {
+            DownloadSource::DirectUrl { ref url } => {
+                validate_direct_url(url)?;
+            }
+            #[cfg(feature = "native-youtube")]
+            DownloadSource::YouTubeMusic { .. } => {}
         }
 
         // Return completed item immediately if already verified on disk.
@@ -777,11 +800,17 @@ impl DownloadManager {
             Url,
             Option<u64>,
             Option<String>,
-            Option<crate::native_range::UrlRefresher>,
+            UrlRefresherSlot,
         ) = match entry.source {
             DownloadSource::DirectUrl { ref url } => {
                 let parsed = validate_direct_url(url)?;
-                (self.http.clone(), parsed, entry.total_bytes, entry.content_type.clone(), None)
+                (
+                    self.http.clone(),
+                    parsed,
+                    entry.total_bytes,
+                    entry.content_type.clone(),
+                    Default::default(),
+                )
             }
             #[cfg(feature = "native-youtube")]
             DownloadSource::YouTubeMusic {
@@ -853,8 +882,7 @@ impl DownloadManager {
 
             if matches!(status, StatusCode::FORBIDDEN | StatusCode::GONE)
                 && !refreshed_once
-                && let Some(ref refresh) = refresher
-                && let Some(fresh_url) = refresh(io::ErrorKind::PermissionDenied).await
+                && let Some(fresh_url) = try_refresh_url(&refresher).await
             {
                 refreshed_once = true;
                 url = fresh_url;

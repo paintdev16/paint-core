@@ -84,9 +84,11 @@ async fn resumes_from_part_file_using_http_206_range_and_if_range() {
     let server = MockServer::start().await;
     let full: Vec<u8> = (0..10_000).map(|i| (i % 256) as u8).collect();
     let split = 4_000usize;
+    let url = format!("{}/resume.m4a", server.uri());
     Mock::given(method("GET"))
         .and(path("/resume.m4a"))
         .and(header("range", format!("bytes={split}-").as_str()))
+        .and(header("if-range", "\"v1\""))
         .respond_with(
             ResponseTemplate::new(206)
                 .insert_header("content-type", "audio/mp4")
@@ -103,14 +105,26 @@ async fn resumes_from_part_file_using_http_206_range_and_if_range() {
 
     let (dir, store) = open_store("resume-206", 1024 * 1024);
     fs::write(store.part_path("track-r"), &full[..split]).unwrap();
+    // Persist the paused task so DownloadManager::open retains the .part file on recovery.
+    let persisted = serde_json::json!([{
+        "media_id": "track-r",
+        "title": "Resumable",
+        "source": { "kind": "direct_url", "url": url },
+        "state": "paused",
+        "downloaded_bytes": split,
+        "total_bytes": full.len(),
+        "content_type": "audio/mp4",
+        "etag": "\"v1\"",
+        "last_modified": null,
+        "attempts": 0,
+        "automatic": false,
+        "error_kind": null,
+        "error_message": null
+    }]);
+    fs::write(store.root().join("downloads.json"), persisted.to_string()).unwrap();
 
     let manager = DownloadManager::open(Arc::clone(&store), DownloadManagerConfig::default()).unwrap();
-    manager
-        .enqueue(DownloadRequest::direct_url(
-            "track-r",
-            format!("{}/resume.m4a", server.uri()),
-        ))
-        .unwrap();
+    manager.resume("track-r").unwrap();
 
     let done = wait_for_state(&manager, "track-r", DownloadState::Completed).await;
     assert_eq!(done.downloaded_bytes, full.len() as u64);
