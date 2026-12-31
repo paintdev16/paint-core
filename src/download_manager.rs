@@ -9,10 +9,11 @@
 //! - Atomic persistence of queue state (`downloads.json`) for crash recovery
 //! - Duplicate prevention, pause/resume/cancel/retry/remove, live progress/speed/ETA
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -20,6 +21,7 @@ use reqwest::header::{CONTENT_RANGE, CONTENT_TYPE, ETAG, IF_RANGE, LAST_MODIFIED
 use reqwest::{Client, StatusCode, Url};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Semaphore, broadcast, watch};
+use tokio::task::JoinSet;
 
 use crate::offline_media::{OfflineMediaError, OfflineMediaItem, OfflineMediaStore};
 #[cfg(feature = "native-youtube")]
@@ -48,7 +50,11 @@ async fn try_refresh_url(_refresher: &UrlRefresherSlot) -> Option<Url> {
 
 const STATE_FILE: &str = "downloads.json";
 const MAX_STATE_BYTES: u64 = 8 * 1024 * 1024;
-const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(150);
+const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(300);
+const DEFAULT_RANGE_CHUNK_BYTES: u64 = 2 * 1024 * 1024;
+const DEFAULT_MAX_PARALLEL_RANGES: usize = 2;
+const MAX_URL_REFRESHES: u32 = 2;
+const SPEED_EMA_ALPHA: f64 = 0.30;
 
 /// Lifecycle state of a managed download.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -149,6 +155,11 @@ pub struct DownloadManagerConfig {
     pub initial_retry_delay: Duration,
     pub max_retry_delay: Duration,
     pub max_file_bytes: u64,
+    /// Bounded HTTP `Range` block size in bytes (default: 2 MiB) to avoid
+    /// open-ended stream throttling on hosts such as `googlevideo.com`.
+    pub range_chunk_bytes: u64,
+    /// Maximum concurrent bounded `Range` requests per download (default: 2).
+    pub max_parallel_ranges: usize,
 }
 
 impl Default for DownloadManagerConfig {
@@ -159,6 +170,8 @@ impl Default for DownloadManagerConfig {
             initial_retry_delay: Duration::from_millis(300),
             max_retry_delay: Duration::from_secs(10),
             max_file_bytes: 512 * 1024 * 1024,
+            range_chunk_bytes: DEFAULT_RANGE_CHUNK_BYTES,
+            max_parallel_ranges: DEFAULT_MAX_PARALLEL_RANGES,
         }
     }
 }
@@ -226,16 +239,19 @@ struct PersistedEntry {
     automatic: bool,
     error_kind: Option<String>,
     error_message: Option<String>,
+    /// Merged, sorted half-open `[start, end)` byte intervals already synced to `.part`.
+    /// Optional for backwards compatibility with older `downloads.json` files.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    completed_ranges: Vec<(u64, u64)>,
 }
 
 impl PersistedEntry {
     fn snapshot(&self, speed_bytes_per_sec: u64) -> DownloadItemSnapshot {
-        let eta_seconds = match (self.total_bytes, speed_bytes_per_sec) {
-            (Some(total), speed) if speed > 0 && total > self.downloaded_bytes => {
-                Some((total - self.downloaded_bytes) / speed)
-            }
-            _ => None,
-        };
+        let eta_seconds = compute_eta_seconds(
+            self.total_bytes,
+            self.downloaded_bytes,
+            speed_bytes_per_sec,
+        );
         DownloadItemSnapshot {
             media_id: self.media_id.clone(),
             title: self.title.clone(),
@@ -290,6 +306,8 @@ impl DownloadManager {
     ) -> io::Result<Arc<Self>> {
         let config = DownloadManagerConfig {
             max_concurrent: config.max_concurrent.max(1),
+            range_chunk_bytes: config.range_chunk_bytes.max(1),
+            max_parallel_ranges: config.max_parallel_ranges.max(1),
             ..config
         };
         let state_path = store.root().join(STATE_FILE);
@@ -303,9 +321,22 @@ impl DownloadManager {
             if matches!(entry.state, DownloadState::Paused | DownloadState::Failed) {
                 let part = store.part_path(&entry.media_id);
                 if let Ok(meta) = fs::metadata(&part) {
-                    entry.downloaded_bytes = meta.len();
+                    let file_len = meta.len();
+                    if entry.completed_ranges.is_empty() && file_len > 0 {
+                        // Legacy sequential downloads.json without completed_ranges.
+                        let capped = entry
+                            .total_bytes
+                            .map_or(file_len, |total| file_len.min(total));
+                        if capped > 0 {
+                            entry.completed_ranges = vec![(0, capped)];
+                        }
+                    } else {
+                        clamp_and_merge_ranges(&mut entry.completed_ranges, file_len);
+                    }
+                    entry.downloaded_bytes = total_covered(&entry.completed_ranges);
                     keep_parts.insert(entry.media_id.clone());
                 } else {
+                    entry.completed_ranges.clear();
                     entry.downloaded_bytes = 0;
                 }
             }
@@ -380,6 +411,11 @@ impl DownloadManager {
                 automatic: existing.automatic || request.automatic,
                 error_kind: None,
                 error_message: None,
+                completed_ranges: if existing.bytes > 0 {
+                    vec![(0, existing.bytes)]
+                } else {
+                    Vec::new()
+                },
             };
             let snap = entry.snapshot(0);
             let mut st = self
@@ -403,15 +439,12 @@ impl DownloadManager {
             {
                 return Ok(existing.snapshot(st.speeds.get(&id).copied().unwrap_or(0)));
             }
-            let part_len = fs::metadata(self.store.part_path(&id))
-                .map(|m| m.len())
-                .unwrap_or(0);
             let entry = PersistedEntry {
                 media_id: id.clone(),
                 title: request.title,
                 source: request.source,
                 state: DownloadState::Queued,
-                downloaded_bytes: part_len,
+                downloaded_bytes: 0,
                 total_bytes: None,
                 content_type: None,
                 etag: None,
@@ -420,6 +453,7 @@ impl DownloadManager {
                 automatic: request.automatic,
                 error_kind: None,
                 error_message: None,
+                completed_ranges: Vec::new(),
             };
             st.entries.insert(id.clone(), entry);
             let (tx, _rx) = watch::channel(ControlSignal::Run);
@@ -533,6 +567,7 @@ impl DownloadManager {
             .ok_or(OfflineMediaError::NotFound)?;
         entry.state = DownloadState::Cancelled;
         entry.downloaded_bytes = 0;
+        entry.completed_ranges.clear();
         entry.error_kind = None;
         entry.error_message = None;
         if let Some(tx) = st.signals.get(media_id) {
@@ -795,7 +830,7 @@ impl DownloadManager {
         self.set_state(media_id, DownloadState::Resolving);
 
         #[allow(unused_variables)]
-        let (http, mut url, expected_total, mut content_type, refresher): (
+        let (http, initial_url, mut total_bytes, mut content_type, refresher): (
             Client,
             Url,
             Option<u64>,
@@ -849,7 +884,7 @@ impl DownloadManager {
 
         let part_path = self.store.part_path(media_id);
         let available = self.store.available_bytes(media_id);
-        if let Some(total) = expected_total {
+        if let Some(total) = total_bytes {
             if total > self.config.max_file_bytes {
                 return Err(OfflineMediaError::LimitExceeded);
             }
@@ -861,47 +896,80 @@ impl DownloadManager {
             }
         }
 
-        let mut offset = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
-        let mut refreshed_once = false;
-
-        let response = loop {
-            let mut req = http.get(url.clone());
-            if offset > 0 {
-                req = req.header(RANGE, format!("bytes={offset}-"));
-                if let Some(etag) = entry.etag.as_deref() {
-                    req = req.header(IF_RANGE, etag);
-                } else if let Some(lm) = entry.last_modified.as_deref() {
-                    req = req.header(IF_RANGE, lm);
+        let mut completed = entry.completed_ranges.clone();
+        if let Ok(meta) = fs::metadata(&part_path) {
+            let file_len = meta.len();
+            if completed.is_empty() && file_len > 0 && entry.downloaded_bytes > 0 {
+                let capped = total_bytes.map_or(file_len, |total| file_len.min(total));
+                if capped > 0 {
+                    completed.push((0, capped));
                 }
             }
-            let resp = req
-                .send()
-                .await
-                .map_err(crate::offline_media::map_reqwest_error)?;
-            let status = resp.status();
-
-            if matches!(status, StatusCode::FORBIDDEN | StatusCode::GONE)
-                && !refreshed_once
-                && let Some(fresh_url) = try_refresh_url(&refresher).await
-            {
-                refreshed_once = true;
-                url = fresh_url;
-                continue;
+            clamp_and_merge_ranges(&mut completed, file_len);
+        } else {
+            completed.clear();
+        }
+        if let Some(total) = total_bytes {
+            clamp_and_merge_ranges(&mut completed, total);
+            if contiguous_prefix(&completed) == total {
+                self.set_state(media_id, DownloadState::Verifying);
+                return self.store.commit_part(
+                    media_id,
+                    &part_path,
+                    Some(total),
+                    content_type,
+                    entry.automatic,
+                );
             }
-            break resp;
+        }
+
+        let refresher = Arc::new(refresher);
+        let shared_url = Arc::new(tokio::sync::Mutex::new((initial_url, 0u32)));
+        let chunk_size = self.config.range_chunk_bytes.max(1);
+        let mut etag = entry.etag.clone();
+        let mut last_modified = entry.last_modified.clone();
+        let mut tracker = SpeedTracker::new();
+
+        // Start with a bounded Range request so we never open an unthrottled open-ended GET
+        // against hosts like googlevideo.com and can detect 200 OK fallback safely.
+        let first_start = contiguous_prefix(&completed);
+        let first_end = match total_bytes {
+            Some(total) => first_start
+                .saturating_add(chunk_size - 1)
+                .min(total.saturating_sub(1)),
+            None => first_start.saturating_add(chunk_size - 1),
         };
+        let if_range_token = etag.as_deref().or(last_modified.as_deref());
+
+        // Always return 1st error or check abort; also avoid unused variable warning for response_url_gen
+        let (response, _) = fetch_with_refresh(
+            &http,
+            &shared_url,
+            &refresher,
+            Some((first_start, first_end)),
+            if first_start > 0 {
+                if_range_token
+            } else {
+                None
+            },
+        )
+        .await?;
 
         let status = response.status();
-        let response_etag = response
+        if let Some(v) = response
             .headers()
             .get(ETAG)
             .and_then(|v| v.to_str().ok())
-            .map(str::to_owned);
-        let response_lm = response
+        {
+            etag = Some(v.to_owned());
+        }
+        if let Some(v) = response
             .headers()
             .get(LAST_MODIFIED)
             .and_then(|v| v.to_str().ok())
-            .map(str::to_owned);
+        {
+            last_modified = Some(v.to_owned());
+        }
         if content_type.is_none() {
             content_type = response
                 .headers()
@@ -910,18 +978,46 @@ impl DownloadManager {
                 .map(str::to_owned);
         }
 
-        let mut total_bytes = expected_total;
-        let mut reset_part = false;
         match status {
             StatusCode::OK => {
-                if offset > 0 {
-                    // Server ignored Range or resource changed: restart cleanly from byte 0.
-                    offset = 0;
-                    reset_part = true;
-                }
+                // Server ignored Range or resource changed: fall back safely to sequential from 0.
                 if let Some(cl) = response.content_length() {
                     total_bytes = Some(cl);
                 }
+                if let Some(total) = total_bytes {
+                    if total > self.config.max_file_bytes {
+                        return Err(OfflineMediaError::LimitExceeded);
+                    }
+                    if total > available {
+                        return Err(OfflineMediaError::InsufficientStorage {
+                            required: total,
+                            available,
+                        });
+                    }
+                }
+                self.update_entry_metadata(
+                    media_id,
+                    DownloadState::Downloading,
+                    total_bytes,
+                    content_type.clone(),
+                    etag.clone(),
+                    last_modified.clone(),
+                    &[],
+                    0,
+                );
+                tracker.reset();
+                return self
+                    .download_sequential_full(
+                        media_id,
+                        response,
+                        &part_path,
+                        total_bytes,
+                        available,
+                        content_type,
+                        entry.automatic,
+                        &mut tracker,
+                    )
+                    .await;
             }
             StatusCode::PARTIAL_CONTENT => {
                 let cr = response
@@ -929,20 +1025,82 @@ impl DownloadManager {
                     .get(CONTENT_RANGE)
                     .and_then(|v| v.to_str().ok())
                     .ok_or(OfflineMediaError::Corrupt)?;
-                let (start, _end, total) = parse_content_range(cr)?;
-                if start != offset {
+                let (start, end, total) = parse_content_range(cr)?;
+                if start != first_start || end < start || end > first_end {
                     return Err(OfflineMediaError::Corrupt);
                 }
-                if let Some(expected) = entry.total_bytes
-                    && let Some(total) = total
-                    && expected != total
+                if let Some(known_total) = entry.total_bytes
+                    && let Some(resp_total) = total
+                    && known_total != resp_total
                 {
-                    // Resource size changed: restart from 0 on next attempt.
                     let _ = fs::remove_file(&part_path);
+                    self.clear_completed_ranges(media_id);
                     return Err(OfflineMediaError::Corrupt);
                 }
-                if let Some(total) = total {
-                    total_bytes = Some(total);
+                if let Some(resp_total) = total {
+                    total_bytes = Some(resp_total);
+                }
+                if let Some(total) = total_bytes {
+                    if total > self.config.max_file_bytes {
+                        return Err(OfflineMediaError::LimitExceeded);
+                    }
+                    if total > available {
+                        return Err(OfflineMediaError::InsufficientStorage {
+                            required: total,
+                            available,
+                        });
+                    }
+                }
+
+                let covered = total_covered(&completed);
+                self.update_entry_metadata(
+                    media_id,
+                    DownloadState::Downloading,
+                    total_bytes,
+                    content_type.clone(),
+                    etag.clone(),
+                    last_modified.clone(),
+                    &completed,
+                    covered,
+                );
+                tracker.reset();
+
+                let mut file = OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .open(&part_path)
+                    .map_err(crate::offline_media::map_io_error)?;
+                let expected_block_len = end - start + 1;
+                let written = self
+                    .write_response_at(
+                        media_id,
+                        response,
+                        &mut file,
+                        start,
+                        expected_block_len,
+                        covered,
+                        total_bytes,
+                        available,
+                        &mut tracker,
+                    )
+                    .await?;
+                if written != expected_block_len {
+                    let _ = file.sync_all();
+                    return Err(OfflineMediaError::Incomplete {
+                        received: written,
+                        expected: expected_block_len,
+                    });
+                }
+                file.sync_all()
+                    .map_err(crate::offline_media::map_io_error)?;
+                drop(file);
+
+                completed.push((start, end + 1));
+                merge_ranges(&mut completed);
+                let covered = total_covered(&completed);
+                self.persist_completed_ranges(media_id, &completed, covered, total_bytes);
+                if let Some(speed) = tracker.record(0, true) {
+                    self.record_progress(media_id, covered, total_bytes, speed);
                 }
             }
             StatusCode::RANGE_NOT_SATISFIABLE => {
@@ -952,7 +1110,7 @@ impl DownloadManager {
                     .and_then(|v| v.to_str().ok())
                     && let Some(total_str) = cr.strip_prefix("bytes */")
                     && let Ok(total) = total_str.trim().parse::<u64>()
-                    && offset == total
+                    && contiguous_prefix(&completed) == total
                 {
                     self.set_state(media_id, DownloadState::Verifying);
                     return self.store.commit_part(
@@ -964,6 +1122,7 @@ impl DownloadManager {
                     );
                 }
                 let _ = fs::remove_file(&part_path);
+                self.clear_completed_ranges(media_id);
                 return Err(OfflineMediaError::Corrupt);
             }
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
@@ -983,61 +1142,410 @@ impl DownloadManager {
             }
         }
 
-        if let Some(total) = total_bytes {
-            if total > self.config.max_file_bytes {
-                return Err(OfflineMediaError::LimitExceeded);
-            }
-            if total > available {
-                return Err(OfflineMediaError::InsufficientStorage {
-                    required: total,
-                    available,
+        let Some(total) = total_bytes else {
+            // Without total_bytes from Content-Range, verify what we have only if complete.
+            return Err(OfflineMediaError::Incomplete {
+                received: total_covered(&completed),
+                expected: 0,
+            });
+        };
+
+        let remaining = pending_chunks(total, &completed, chunk_size);
+        if !remaining.is_empty() {
+            let file = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .open(&part_path)
+                .map_err(crate::offline_media::map_io_error)?;
+            let shared_file = Arc::new(Mutex::new(file));
+            let shared_completed = Arc::new(Mutex::new(completed.clone()));
+            let queue = Arc::new(tokio::sync::Mutex::new(VecDeque::from(remaining.clone())));
+            let in_flight = Arc::new(AtomicU64::new(0));
+            let shared_tracker = Arc::new(Mutex::new(tracker));
+            let abort = Arc::new(AtomicBool::new(false));
+            let first_error: Arc<Mutex<Option<OfflineMediaError>>> = Arc::new(Mutex::new(None));
+
+            let worker_count = self.config.max_parallel_ranges.min(remaining.len()).max(1);
+            let mut join_set = JoinSet::new();
+            let validator = etag.clone().or_else(|| last_modified.clone());
+
+            for _ in 0..worker_count {
+                let http = http.clone();
+                let shared_url = Arc::clone(&shared_url);
+                let refresher = Arc::clone(&refresher);
+                let shared_file = Arc::clone(&shared_file);
+                let shared_completed = Arc::clone(&shared_completed);
+                let queue = Arc::clone(&queue);
+                let in_flight = Arc::clone(&in_flight);
+                let shared_tracker = Arc::clone(&shared_tracker);
+                let abort = Arc::clone(&abort);
+                let first_error = Arc::clone(&first_error);
+                let validator = validator.clone();
+                let media_id_owned = media_id.to_owned();
+                let signals = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .signals
+                    .get(media_id)
+                    .cloned();
+                let max_retries = self.config.max_retries;
+                let init_delay = self.config.initial_retry_delay;
+                let max_delay = self.config.max_retry_delay;
+                let events_tx = self.events_tx.clone();
+                let part_progress_cb = move |downloaded_bytes: u64, speed: u64| {
+                    let eta_seconds = compute_eta_seconds(Some(total), downloaded_bytes, speed);
+                    let _ = events_tx.send(DownloadEvent::Progress {
+                        media_id: media_id_owned.clone(),
+                        downloaded_bytes,
+                        total_bytes: Some(total),
+                        speed_bytes_per_sec: speed,
+                        eta_seconds,
+                    });
+                };
+
+                join_set.spawn(async move {
+                    let is_cancelled = || {
+                        abort.load(Ordering::Acquire)
+                            || signals
+                                .as_ref()
+                                .map(|tx| *tx.borrow() != ControlSignal::Run)
+                                .unwrap_or(true)
+                    };
+
+                    loop {
+                        if is_cancelled() {
+                            return Err(OfflineMediaError::Cancelled);
+                        }
+                        let Some((req_start, req_end)) = queue.lock().await.pop_front() else {
+                            return Ok(());
+                        };
+                        let expected_len = req_end - req_start + 1;
+                        let mut attempt = 0u32;
+
+                        let block_result = loop {
+                            if is_cancelled() {
+                                break Err(OfflineMediaError::Cancelled);
+                            }
+                            let fetch_res = fetch_with_refresh(
+                                &http,
+                                &shared_url,
+                                &refresher,
+                                Some((req_start, req_end)),
+                                validator.as_deref(),
+                            )
+                            .await;
+                            let resp = match fetch_res {
+                                Ok((resp, _)) => resp,
+                                Err(err) => {
+                                    if is_retryable(&err) && attempt < max_retries && !is_cancelled()
+                                    {
+                                        attempt += 1;
+                                        let delay = init_delay
+                                            .saturating_mul(1u32 << (attempt - 1).min(6))
+                                            .min(max_delay);
+                                        tokio::time::sleep(delay).await;
+                                        continue;
+                                    }
+                                    break Err(err);
+                                }
+                            };
+
+                            let status = resp.status();
+                            match status {
+                                StatusCode::PARTIAL_CONTENT => {
+                                    let cr = match resp
+                                        .headers()
+                                        .get(CONTENT_RANGE)
+                                        .and_then(|v| v.to_str().ok())
+                                    {
+                                        Some(v) => v,
+                                        None => break Err(OfflineMediaError::Corrupt),
+                                    };
+                                    let (s, e, resp_total) = match parse_content_range(cr) {
+                                        Ok(parsed) => parsed,
+                                        Err(err) => break Err(err),
+                                    };
+                                    if s != req_start
+                                        || e != req_end
+                                        || resp_total.is_some_and(|rt| rt != total)
+                                    {
+                                        break Err(OfflineMediaError::Corrupt);
+                                    }
+                                }
+                                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
+                                    break Err(OfflineMediaError::AuthRequired(format!(
+                                        "HTTP {}",
+                                        status.as_u16()
+                                    )));
+                                }
+                                StatusCode::NOT_FOUND | StatusCode::GONE => {
+                                    break Err(OfflineMediaError::Unavailable(format!(
+                                        "HTTP {}",
+                                        status.as_u16()
+                                    )));
+                                }
+                                StatusCode::OK => {
+                                    // Never overwrite sibling parallel blocks with a full 200 OK body.
+                                    break Err(OfflineMediaError::Corrupt);
+                                }
+                                other => {
+                                    let err = OfflineMediaError::HttpStatus(other.as_u16());
+                                    if is_retryable(&err) && attempt < max_retries && !is_cancelled()
+                                    {
+                                        attempt += 1;
+                                        let delay = init_delay
+                                            .saturating_mul(1u32 << (attempt - 1).min(6))
+                                            .min(max_delay);
+                                        tokio::time::sleep(delay).await;
+                                        continue;
+                                    }
+                                    break Err(err);
+                                }
+                            }
+
+                            let mut resp = resp;
+                            let mut written = 0u64;
+                            let mut write_err: Option<OfflineMediaError> = None;
+                            while let Some(chunk_res) = resp.chunk().await.transpose() {
+                                if is_cancelled() {
+                                    write_err = Some(OfflineMediaError::Cancelled);
+                                    break;
+                                }
+                                let chunk = match chunk_res {
+                                    Ok(c) => c,
+                                    Err(err) => {
+                                        write_err =
+                                            Some(crate::offline_media::map_reqwest_error(err));
+                                        break;
+                                    }
+                                };
+                                let pos = req_start.saturating_add(written);
+                                if written.saturating_add(chunk.len() as u64) > expected_len {
+                                    write_err = Some(OfflineMediaError::Corrupt);
+                                    break;
+                                }
+                                {
+                                    let mut file = shared_file
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    if let Err(err) = file
+                                        .seek(SeekFrom::Start(pos))
+                                        .and_then(|_| file.write_all(&chunk))
+                                    {
+                                        write_err =
+                                            Some(crate::offline_media::map_io_error(err));
+                                        break;
+                                    }
+                                }
+                                let clen = chunk.len() as u64;
+                                written = written.saturating_add(clen);
+                                let inflight_now =
+                                    in_flight.fetch_add(clen, Ordering::Relaxed) + clen;
+                                let maybe_speed = shared_tracker
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .record(clen, false);
+                                if let Some(speed) = maybe_speed {
+                                    let done_bytes = total_covered(
+                                        &shared_completed
+                                            .lock()
+                                            .unwrap_or_else(std::sync::PoisonError::into_inner),
+                                    );
+                                    part_progress_cb(
+                                        done_bytes.saturating_add(inflight_now).min(total),
+                                        speed,
+                                    );
+                                }
+                            }
+                            in_flight.fetch_sub(written, Ordering::Relaxed);
+
+                            if let Some(err) = write_err {
+                                if is_retryable(&err) && attempt < max_retries && !is_cancelled() {
+                                    attempt += 1;
+                                    let delay = init_delay
+                                        .saturating_mul(1u32 << (attempt - 1).min(6))
+                                        .min(max_delay);
+                                    tokio::time::sleep(delay).await;
+                                    continue;
+                                }
+                                break Err(err);
+                            }
+                            if written != expected_len {
+                                let err = OfflineMediaError::Incomplete {
+                                    received: written,
+                                    expected: expected_len,
+                                };
+                                if attempt < max_retries && !is_cancelled() {
+                                    attempt += 1;
+                                    let delay = init_delay
+                                        .saturating_mul(1u32 << (attempt - 1).min(6))
+                                        .min(max_delay);
+                                    tokio::time::sleep(delay).await;
+                                    continue;
+                                }
+                                break Err(err);
+                            }
+                            break Ok(());
+                        };
+
+                        match block_result {
+                            Ok(()) => {
+                                // Sync once per completed block instead of every network chunk.
+                                if let Err(err) = shared_file
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .sync_all()
+                                {
+                                    abort.store(true, Ordering::Release);
+                                    let mut slot = first_error
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    if slot.is_none() {
+                                        *slot = Some(crate::offline_media::map_io_error(err));
+                                    }
+                                    return Err(OfflineMediaError::Cancelled);
+                                }
+                                let done_bytes = {
+                                    let mut done = shared_completed
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    done.push((req_start, req_end + 1));
+                                    merge_ranges(&mut done);
+                                    total_covered(&done)
+                                };
+                                let speed = shared_tracker
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .record(0, true)
+                                    .unwrap_or(0);
+                                part_progress_cb(
+                                    done_bytes
+                                        .saturating_add(in_flight.load(Ordering::Relaxed))
+                                        .min(total),
+                                    speed,
+                                );
+                            }
+                            Err(err) => {
+                                abort.store(true, Ordering::Release);
+                                if !matches!(err, OfflineMediaError::Cancelled) {
+                                    let mut slot = first_error
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    if slot.is_none() {
+                                        *slot = Some(err);
+                                    }
+                                }
+                                return Err(OfflineMediaError::Cancelled);
+                            }
+                        }
+                    }
                 });
             }
-        }
 
-        {
-            let mut st = self
-                .state
+            while join_set.join_next().await.is_some() {
+                let done_snapshot = shared_completed
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                let covered = total_covered(&done_snapshot);
+                let speed = shared_tracker
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .ema
+                    .map(|v| v.round().max(0.0) as u64)
+                    .unwrap_or(0);
+                {
+                    let mut st = self
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if let Some(e) = st.entries.get_mut(media_id) {
+                        e.completed_ranges = done_snapshot;
+                        e.downloaded_bytes = covered;
+                        e.total_bytes = Some(total);
+                    }
+                    st.speeds.insert(media_id.to_owned(), speed);
+                }
+                let _ = self.persist_current();
+                self.publish();
+            }
+
+            // Sync once before releasing the shared file handle and persist completed ranges.
+            let _ = shared_file
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(e) = st.entries.get_mut(media_id) {
-                e.state = DownloadState::Downloading;
-                e.total_bytes = total_bytes;
-                e.content_type = content_type.clone();
-                if response_etag.is_some() {
-                    e.etag = response_etag;
-                }
-                if response_lm.is_some() {
-                    e.last_modified = response_lm;
-                }
-                e.downloaded_bytes = offset;
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .sync_all();
+            drop(shared_file);
+
+            completed = shared_completed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            let covered = total_covered(&completed);
+            self.persist_completed_ranges(media_id, &completed, covered, Some(total));
+
+            if let Some(err) = first_error
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+            {
+                return Err(err);
+            }
+            if self.current_signal(media_id) != ControlSignal::Run {
+                return Err(OfflineMediaError::Cancelled);
             }
         }
-        self.emit(DownloadEvent::StateChanged {
-            media_id: media_id.to_owned(),
-            state: DownloadState::Downloading,
-        });
-        self.publish();
 
+        if contiguous_prefix(&completed) != total {
+            return Err(OfflineMediaError::Incomplete {
+                received: total_covered(&completed),
+                expected: total,
+            });
+        }
+
+        self.set_state(media_id, DownloadState::Verifying);
+        self.store.commit_part(
+            media_id,
+            &part_path,
+            Some(total),
+            content_type,
+            entry.automatic,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn download_sequential_full(
+        &self,
+        media_id: &str,
+        mut response: reqwest::Response,
+        part_path: &Path,
+        total_bytes: Option<u64>,
+        available: u64,
+        content_type: Option<String>,
+        automatic: bool,
+        tracker: &mut SpeedTracker,
+    ) -> Result<OfflineMediaItem, OfflineMediaError> {
         let mut file = OpenOptions::new()
             .create(true)
             .write(true)
-            .truncate(reset_part)
-            .open(&part_path)
+            .truncate(true)
+            .open(part_path)
             .map_err(crate::offline_media::map_io_error)?;
-        if !reset_part && offset > 0 {
-            file.seek(SeekFrom::Start(offset))
-                .map_err(crate::offline_media::map_io_error)?;
-        }
-
-        let mut response = response;
-        let mut downloaded = offset;
-        let mut window_bytes = 0u64;
-        let mut window_start = Instant::now();
-
+        let mut downloaded = 0u64;
         loop {
             if self.current_signal(media_id) != ControlSignal::Run {
                 let _ = file.sync_all();
+                self.persist_completed_ranges(
+                    media_id,
+                    &if downloaded > 0 {
+                        vec![(0, downloaded)]
+                    } else {
+                        Vec::new()
+                    },
+                    downloaded,
+                    total_bytes,
+                );
                 return Err(OfflineMediaError::Cancelled);
             }
             let chunk = match response.chunk().await {
@@ -1045,6 +1553,16 @@ impl DownloadManager {
                 Ok(None) => break,
                 Err(error) => {
                     let _ = file.sync_all();
+                    self.persist_completed_ranges(
+                        media_id,
+                        &if downloaded > 0 {
+                            vec![(0, downloaded)]
+                        } else {
+                            Vec::new()
+                        },
+                        downloaded,
+                        total_bytes,
+                    );
                     self.record_progress(media_id, downloaded, total_bytes, 0);
                     return Err(crate::offline_media::map_reqwest_error(error));
                 }
@@ -1061,14 +1579,8 @@ impl DownloadManager {
             }
             file.write_all(&chunk)
                 .map_err(crate::offline_media::map_io_error)?;
-            window_bytes = window_bytes.saturating_add(chunk.len() as u64);
-
-            let elapsed = window_start.elapsed();
-            if elapsed >= PROGRESS_EMIT_INTERVAL {
-                let speed = ((window_bytes as f64) / elapsed.as_secs_f64()) as u64;
+            if let Some(speed) = tracker.record(chunk.len() as u64, false) {
                 self.record_progress(media_id, downloaded, total_bytes, speed);
-                window_bytes = 0;
-                window_start = Instant::now();
             }
         }
         file.sync_all()
@@ -1091,11 +1603,142 @@ impl DownloadManager {
         self.set_state(media_id, DownloadState::Verifying);
         self.store.commit_part(
             media_id,
-            &part_path,
+            part_path,
             total_bytes,
             content_type,
-            entry.automatic,
+            automatic,
         )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn write_response_at(
+        &self,
+        media_id: &str,
+        mut response: reqwest::Response,
+        file: &mut File,
+        start: u64,
+        expected_len: u64,
+        base_completed: u64,
+        total_bytes: Option<u64>,
+        available: u64,
+        tracker: &mut SpeedTracker,
+    ) -> Result<u64, OfflineMediaError> {
+        file.seek(SeekFrom::Start(start))
+            .map_err(crate::offline_media::map_io_error)?;
+        let mut written = 0u64;
+        loop {
+            if self.current_signal(media_id) != ControlSignal::Run {
+                let _ = file.sync_all();
+                return Err(OfflineMediaError::Cancelled);
+            }
+            let chunk = match response.chunk().await {
+                Ok(Some(chunk)) => chunk,
+                Ok(None) => break,
+                Err(error) => {
+                    let _ = file.sync_all();
+                    return Err(crate::offline_media::map_reqwest_error(error));
+                }
+            };
+            let clen = chunk.len() as u64;
+            if written.saturating_add(clen) > expected_len {
+                return Err(OfflineMediaError::Corrupt);
+            }
+            let end_pos = start.saturating_add(written).saturating_add(clen);
+            if end_pos > self.config.max_file_bytes {
+                return Err(OfflineMediaError::LimitExceeded);
+            }
+            if end_pos > available {
+                return Err(OfflineMediaError::InsufficientStorage {
+                    required: end_pos,
+                    available,
+                });
+            }
+            file.write_all(&chunk)
+                .map_err(crate::offline_media::map_io_error)?;
+            written = written.saturating_add(clen);
+            if let Some(speed) = tracker.record(clen, false) {
+                self.record_progress(
+                    media_id,
+                    base_completed.saturating_add(written),
+                    total_bytes,
+                    speed,
+                );
+            }
+        }
+        Ok(written)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn update_entry_metadata(
+        &self,
+        media_id: &str,
+        state: DownloadState,
+        total_bytes: Option<u64>,
+        content_type: Option<String>,
+        etag: Option<String>,
+        last_modified: Option<String>,
+        completed_ranges: &[(u64, u64)],
+        downloaded_bytes: u64,
+    ) {
+        {
+            let mut st = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(e) = st.entries.get_mut(media_id) {
+                e.state = state;
+                e.total_bytes = total_bytes;
+                e.content_type = content_type;
+                e.etag = etag;
+                e.last_modified = last_modified;
+                e.completed_ranges = completed_ranges.to_vec();
+                e.downloaded_bytes = downloaded_bytes;
+            }
+        }
+        let _ = self.persist_current();
+        self.emit(DownloadEvent::StateChanged {
+            media_id: media_id.to_owned(),
+            state,
+        });
+        self.publish();
+    }
+
+    fn persist_completed_ranges(
+        &self,
+        media_id: &str,
+        completed: &[(u64, u64)],
+        downloaded_bytes: u64,
+        total_bytes: Option<u64>,
+    ) {
+        {
+            let mut st = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(e) = st.entries.get_mut(media_id) {
+                e.completed_ranges = completed.to_vec();
+                e.downloaded_bytes = downloaded_bytes;
+                if total_bytes.is_some() {
+                    e.total_bytes = total_bytes;
+                }
+            }
+        }
+        let _ = self.persist_current();
+        self.publish();
+    }
+
+    fn clear_completed_ranges(&self, media_id: &str) {
+        {
+            let mut st = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(e) = st.entries.get_mut(media_id) {
+                e.completed_ranges.clear();
+                e.downloaded_bytes = 0;
+            }
+        }
+        let _ = self.persist_current();
     }
 
     fn record_progress(
@@ -1116,12 +1759,7 @@ impl DownloadManager {
             }
             st.speeds.insert(media_id.to_owned(), speed_bytes_per_sec);
         }
-        let eta_seconds = match (total_bytes, speed_bytes_per_sec) {
-            (Some(total), speed) if speed > 0 && total > downloaded_bytes => {
-                Some((total - downloaded_bytes) / speed)
-            }
-            _ => None,
-        };
+        let eta_seconds = compute_eta_seconds(total_bytes, downloaded_bytes, speed_bytes_per_sec);
         self.emit(DownloadEvent::Progress {
             media_id: media_id.to_owned(),
             downloaded_bytes,
@@ -1131,6 +1769,197 @@ impl DownloadManager {
         });
         self.publish();
     }
+}
+
+async fn fetch_with_refresh(
+    http: &Client,
+    shared_url: &Arc<tokio::sync::Mutex<(Url, u32)>>,
+    refresher: &Arc<UrlRefresherSlot>,
+    range: Option<(u64, u64)>,
+    if_range: Option<&str>,
+) -> Result<(reqwest::Response, u32), OfflineMediaError> {
+    loop {
+        let (current_url, current_gen) = {
+            let guard = shared_url.lock().await;
+            (guard.0.clone(), guard.1)
+        };
+        let mut req = http.get(current_url);
+        if let Some((start, end)) = range {
+            req = req.header(RANGE, format!("bytes={start}-{end}"));
+            if let Some(token) = if_range {
+                req = req.header(IF_RANGE, token);
+            }
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(crate::offline_media::map_reqwest_error)?;
+        let status = resp.status();
+        if matches!(status, StatusCode::FORBIDDEN | StatusCode::GONE)
+            && current_gen < MAX_URL_REFRESHES
+        {
+            let mut guard = shared_url.lock().await;
+            if guard.1 > current_gen {
+                // Another parallel worker already refreshed the URL; retry immediately.
+                continue;
+            }
+            if let Some(fresh_url) = try_refresh_url(refresher).await {
+                guard.0 = fresh_url;
+                guard.1 = current_gen + 1;
+                drop(guard);
+                continue;
+            }
+        }
+        return Ok((resp, current_gen));
+    }
+}
+
+/// Exponential moving average speed tracker over bounded time windows.
+struct SpeedTracker {
+    ema: Option<f64>,
+    window_bytes: u64,
+    window_start: Instant,
+}
+
+impl SpeedTracker {
+    fn new() -> Self {
+        Self {
+            ema: None,
+            window_bytes: 0,
+            window_start: Instant::now(),
+        }
+    }
+
+    fn reset(&mut self) {
+        self.ema = None;
+        self.window_bytes = 0;
+        self.window_start = Instant::now();
+    }
+
+    fn record(&mut self, bytes: u64, force: bool) -> Option<u64> {
+        self.window_bytes = self.window_bytes.saturating_add(bytes);
+        let elapsed = self.window_start.elapsed();
+        if !force && elapsed < PROGRESS_EMIT_INTERVAL {
+            return None;
+        }
+        let out = self.sample_with_elapsed(elapsed);
+        self.window_bytes = 0;
+        self.window_start = Instant::now();
+        out
+    }
+
+    #[cfg(test)]
+    fn record_at(&mut self, bytes: u64, elapsed: Duration) -> Option<u64> {
+        self.window_bytes = self.window_bytes.saturating_add(bytes);
+        let out = self.sample_with_elapsed(elapsed);
+        self.window_bytes = 0;
+        self.window_start = Instant::now();
+        out
+    }
+
+    fn sample_with_elapsed(&mut self, elapsed: Duration) -> Option<u64> {
+        let secs = elapsed.as_secs_f64();
+        if !secs.is_finite() || secs <= 0.0 {
+            return self.ema.map(|v| v.round().max(0.0) as u64);
+        }
+        if self.window_bytes == 0 {
+            return self.ema.map(|v| v.round().max(0.0) as u64);
+        }
+        let sample = (self.window_bytes as f64) / secs;
+        if !sample.is_finite() {
+            return self.ema.map(|v| v.round().max(0.0) as u64);
+        }
+        let next = match self.ema {
+            Some(prev) => SPEED_EMA_ALPHA * sample + (1.0 - SPEED_EMA_ALPHA) * prev,
+            None => sample,
+        };
+        self.ema = Some(next);
+        Some(next.round().max(0.0) as u64)
+    }
+}
+
+fn compute_eta_seconds(
+    total_bytes: Option<u64>,
+    downloaded_bytes: u64,
+    speed_bytes_per_sec: u64,
+) -> Option<u64> {
+    match (total_bytes, speed_bytes_per_sec) {
+        (Some(total), speed) if speed > 0 && total > downloaded_bytes => {
+            Some((total - downloaded_bytes) / speed)
+        }
+        _ => None,
+    }
+}
+
+/// Merges overlapping or adjacent half-open `[start, end)` byte intervals in place.
+fn merge_ranges(ranges: &mut Vec<(u64, u64)>) {
+    ranges.retain(|&(start, end)| end > start);
+    if ranges.len() <= 1 {
+        return;
+    }
+    ranges.sort_unstable();
+    let mut write = 0usize;
+    for read in 1..ranges.len() {
+        let (start, end) = ranges[read];
+        if start <= ranges[write].1 {
+            ranges[write].1 = ranges[write].1.max(end);
+        } else {
+            write += 1;
+            ranges[write] = (start, end);
+        }
+    }
+    ranges.truncate(write + 1);
+}
+
+fn clamp_and_merge_ranges(ranges: &mut Vec<(u64, u64)>, limit: u64) {
+    for (start, end) in ranges.iter_mut() {
+        *start = (*start).min(limit);
+        *end = (*end).min(limit);
+    }
+    merge_ranges(ranges);
+}
+
+fn total_covered(ranges: &[(u64, u64)]) -> u64 {
+    ranges
+        .iter()
+        .fold(0u64, |acc, &(start, end)| acc.saturating_add(end.saturating_sub(start)))
+}
+
+fn contiguous_prefix(ranges: &[(u64, u64)]) -> u64 {
+    let mut cursor = 0u64;
+    for &(start, end) in ranges {
+        if start > cursor {
+            break;
+        }
+        if end > cursor {
+            cursor = end;
+        }
+    }
+    cursor
+}
+
+/// Produces inclusive `(start, end)` bounded chunks for every uncovered gap in `[0, total)`.
+fn pending_chunks(total: u64, completed: &[(u64, u64)], chunk_size: u64) -> Vec<(u64, u64)> {
+    let chunk_size = chunk_size.max(1);
+    let mut out = Vec::new();
+    let mut cursor = 0u64;
+    for &(start, end) in completed {
+        let gap_end = start.min(total);
+        while cursor < gap_end {
+            let req_end = cursor.saturating_add(chunk_size - 1).min(gap_end - 1);
+            out.push((cursor, req_end));
+            cursor = req_end.saturating_add(1);
+        }
+        if end > cursor {
+            cursor = end.min(total);
+        }
+    }
+    while cursor < total {
+        let req_end = cursor.saturating_add(chunk_size - 1).min(total - 1);
+        out.push((cursor, req_end));
+        cursor = req_end.saturating_add(1);
+    }
+    out
 }
 
 fn load_state(path: &Path) -> io::Result<BTreeMap<String, PersistedEntry>> {
