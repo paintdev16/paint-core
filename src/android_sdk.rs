@@ -195,6 +195,8 @@ struct AndroidSdk {
     lyrics_offsets: Mutex<crate::LyricsOffsetStore>,
     lyrics_offsets_path: Mutex<Option<PathBuf>>,
     offline_store: Mutex<Option<Arc<OfflineMediaStore>>>,
+    download_manager: Mutex<Option<Arc<crate::DownloadManager>>>,
+    download_events: Arc<Mutex<VecDeque<crate::DownloadEvent>>>,
     events: Arc<Mutex<VecDeque<Value>>>,
     event_task: Mutex<Option<JoinHandle<()>>>,
     history_task: Mutex<Option<JoinHandle<()>>>,
@@ -242,6 +244,8 @@ impl AndroidSdk {
             lyrics_offsets: Mutex::new(crate::LyricsOffsetStore::new()),
             lyrics_offsets_path: Mutex::new(None),
             offline_store: Mutex::new(None),
+            download_manager: Mutex::new(None),
+            download_events: Arc::new(Mutex::new(VecDeque::new())),
             events: Arc::new(Mutex::new(VecDeque::new())),
             event_task: Mutex::new(None),
             history_task: Mutex::new(None),
@@ -380,7 +384,15 @@ impl AndroidSdk {
             account_id: account_id.clone(),
             expires_at_epoch_ms,
         });
-        self.sync_player_auth(Some(client));
+        self.sync_player_auth(Some(Arc::clone(&client)));
+        if let Some(dm) = self
+            .download_manager
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+        {
+            dm.set_authenticated_client(Some(client));
+        }
         Ok(json!({
             "status": "authenticated",
             "accountId": account_id,
@@ -397,6 +409,14 @@ impl AndroidSdk {
             .unwrap_or_else(PoisonError::into_inner)
             .sign_out();
         self.sync_player_auth(None);
+        if let Some(dm) = self
+            .download_manager
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+        {
+            dm.set_authenticated_client(None);
+        }
     }
 
     fn sync_player_auth(&self, client: Option<Arc<AuthenticatedClient>>) {
@@ -3679,13 +3699,254 @@ pub unsafe extern "system" fn Java_com_paintcore_NativeBridge_nativeOpenOfflineS
         };
         match OfflineMediaStore::open(dir, max) {
             Ok(store) => {
+                let store = Arc::new(store);
                 *sdk.offline_store
                     .lock()
-                    .unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(store));
+                    .unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&store));
+                let manager = crate::DownloadManager::open(
+                    store,
+                    crate::DownloadManagerConfig::default(),
+                );
+                if let Ok(dm) = manager {
+                    let current_auth = sdk
+                        .auth
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .as_ref()
+                        .map(|a| Arc::clone(&a.client));
+                    dm.set_authenticated_client(current_auth);
+                    let mut rx = dm.subscribe_events();
+                    let sink = Arc::clone(&sdk.download_events);
+                    sdk.runtime.spawn(async move {
+                        while let Ok(event) = rx.recv().await {
+                            let mut queue = sink.lock().unwrap_or_else(PoisonError::into_inner);
+                            if queue.len() >= MAX_EVENTS_BUFFERED {
+                                queue.pop_front();
+                            }
+                            queue.push_back(event);
+                        }
+                    });
+                    *sdk.download_manager
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner) = Some(dm);
+                }
                 ok_json(json!({ "opened": true }))
             }
             Err(e) => err_json("offline", e.to_string()),
         }
+    });
+    unsafe { write_jstring(env, &json) }
+}
+
+fn active_download_manager(sdk: &AndroidSdk) -> Result<Arc<crate::DownloadManager>, (&'static str, String)> {
+    sdk.download_manager
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+        .ok_or(("offline", "gestor de descargas no inicializado".into()))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_com_paintcore_NativeBridge_nativeEnqueueDownload(
+    env: *mut JniEnv,
+    _class: JClass,
+    handle: JLong,
+    media_id: JString,
+    url: JString,
+    title: JString,
+    quality: JString,
+    allow_opus: JBoolean,
+    automatic: JBoolean,
+) -> JString {
+    let json = catch_json(|| {
+        let Some(sdk) = guard_handle(handle) else {
+            return err_json("closed", "handle inválido");
+        };
+        let dm = match active_download_manager(sdk) {
+            Ok(dm) => dm,
+            Err((code, msg)) => return err_json(code, msg),
+        };
+        let media_id = match unsafe { read_jstring(env, media_id) } {
+            Ok(v) => v,
+            Err(e) => return err_json("invalid_arg", e),
+        };
+        let title = if title.is_null() {
+            None
+        } else {
+            unsafe { read_jstring(env, title) }
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        };
+        let source = if !url.is_null() {
+            let raw_url = match unsafe { read_jstring(env, url) } {
+                Ok(v) => v,
+                Err(e) => return err_json("invalid_arg", e),
+            };
+            if raw_url.trim().is_empty() {
+                let q = if quality.is_null() {
+                    crate::native_source::AudioQuality::High
+                } else {
+                    match unsafe { read_jstring(env, quality) }
+                        .ok()
+                        .as_deref()
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .as_deref()
+                    {
+                        Some("low") => crate::native_source::AudioQuality::Low,
+                        Some("medium") => crate::native_source::AudioQuality::Medium,
+                        Some("best") => crate::native_source::AudioQuality::Best,
+                        _ => crate::native_source::AudioQuality::High,
+                    }
+                };
+                crate::DownloadSource::YouTubeMusic {
+                    video_id: media_id.clone(),
+                    quality: q,
+                    preferred_codec: None,
+                    allow_opus: allow_opus != 0,
+                }
+            } else {
+                crate::DownloadSource::DirectUrl { url: raw_url }
+            }
+        } else {
+            let q = if quality.is_null() {
+                crate::native_source::AudioQuality::High
+            } else {
+                match unsafe { read_jstring(env, quality) }
+                    .ok()
+                    .as_deref()
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .as_deref()
+                {
+                    Some("low") => crate::native_source::AudioQuality::Low,
+                    Some("medium") => crate::native_source::AudioQuality::Medium,
+                    Some("best") => crate::native_source::AudioQuality::Best,
+                    _ => crate::native_source::AudioQuality::High,
+                }
+            };
+            crate::DownloadSource::YouTubeMusic {
+                video_id: media_id.clone(),
+                quality: q,
+                preferred_codec: None,
+                allow_opus: allow_opus != 0,
+            }
+        };
+        let request = crate::DownloadRequest {
+            media_id,
+            source,
+            title,
+            automatic: automatic != 0,
+        };
+        let _guard = sdk.runtime.enter();
+        match dm.enqueue(request) {
+            Ok(snap) => ok_json(serde_json::to_value(&snap).unwrap_or_else(|_| json!({}))),
+            Err(e) => err_json("download", e.to_string()),
+        }
+    });
+    unsafe { write_jstring(env, &json) }
+}
+
+macro_rules! jni_download_ctrl {
+    ($fn_name:ident, $method:ident) => {
+        #[unsafe(no_mangle)]
+        pub unsafe extern "system" fn $fn_name(
+            env: *mut JniEnv,
+            _class: JClass,
+            handle: JLong,
+            media_id: JString,
+        ) -> JString {
+            let json = catch_json(|| {
+                let Some(sdk) = guard_handle(handle) else {
+                    return err_json("closed", "handle inválido");
+                };
+                let dm = match active_download_manager(sdk) {
+                    Ok(dm) => dm,
+                    Err((code, msg)) => return err_json(code, msg),
+                };
+                let media_id = match unsafe { read_jstring(env, media_id) } {
+                    Ok(v) => v,
+                    Err(e) => return err_json("invalid_arg", e),
+                };
+                let _guard = sdk.runtime.enter();
+                match dm.$method(&media_id) {
+                    Ok(()) => ok_json(json!({})),
+                    Err(e) => err_json("download", e.to_string()),
+                }
+            });
+            unsafe { write_jstring(env, &json) }
+        }
+    };
+}
+
+jni_download_ctrl!(Java_com_paintcore_NativeBridge_nativePauseDownload, pause);
+jni_download_ctrl!(Java_com_paintcore_NativeBridge_nativeResumeDownload, resume);
+jni_download_ctrl!(Java_com_paintcore_NativeBridge_nativeCancelDownload, cancel);
+jni_download_ctrl!(Java_com_paintcore_NativeBridge_nativeRetryDownload, retry);
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_com_paintcore_NativeBridge_nativeRemoveDownload(
+    env: *mut JniEnv,
+    _class: JClass,
+    handle: JLong,
+    media_id: JString,
+) -> JString {
+    let json = catch_json(|| {
+        let Some(sdk) = guard_handle(handle) else {
+            return err_json("closed", "handle inválido");
+        };
+        let dm = match active_download_manager(sdk) {
+            Ok(dm) => dm,
+            Err((code, msg)) => return err_json(code, msg),
+        };
+        let media_id = match unsafe { read_jstring(env, media_id) } {
+            Ok(v) => v,
+            Err(e) => return err_json("invalid_arg", e),
+        };
+        match dm.remove(&media_id) {
+            Ok(removed) => ok_json(json!({ "removed": removed })),
+            Err(e) => err_json("download", e.to_string()),
+        }
+    });
+    unsafe { write_jstring(env, &json) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_com_paintcore_NativeBridge_nativeDownloadsSnapshot(
+    env: *mut JniEnv,
+    _class: JClass,
+    handle: JLong,
+) -> JString {
+    let json = catch_json(|| {
+        let Some(sdk) = guard_handle(handle) else {
+            return err_json("closed", "handle inválido");
+        };
+        let dm = match active_download_manager(sdk) {
+            Ok(dm) => dm,
+            Err((code, msg)) => return err_json(code, msg),
+        };
+        let items = dm.snapshot();
+        ok_json(serde_json::to_value(&items).unwrap_or_else(|_| json!([])))
+    });
+    unsafe { write_jstring(env, &json) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_com_paintcore_NativeBridge_nativePollDownloadEvents(
+    env: *mut JniEnv,
+    _class: JClass,
+    handle: JLong,
+) -> JString {
+    let json = catch_json(|| {
+        let Some(sdk) = guard_handle(handle) else {
+            return err_json("closed", "handle inválido");
+        };
+        let events: Vec<_> = sdk
+            .download_events
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .drain(..)
+            .collect();
+        ok_json(serde_json::to_value(&events).unwrap_or_else(|_| json!([])))
     });
     unsafe { write_jstring(env, &json) }
 }

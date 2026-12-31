@@ -839,6 +839,90 @@ fn hls_muxed_playlist_url(master: &str) -> Option<String> {
     best.map(|(_, url)| url)
 }
 
+/// Resolved audio source suitable for incremental offline downloads using the same
+/// resolution pipeline as playback (`STREAM_LIMIT`, codec fallback, and auth fallback).
+pub(crate) struct ResolvedDownloadSource {
+    pub(crate) client: Client,
+    pub(crate) url: Url,
+    pub(crate) length: u64,
+    pub(crate) content_type: &'static str,
+    pub(crate) refresher: crate::native_range::UrlRefresher,
+}
+
+pub(crate) async fn resolve_download_source(
+    video_id: &str,
+    quality: AudioQuality,
+    preferred_codec: Option<AudioCodec>,
+    allow_opus: bool,
+    auth: Option<std::sync::Arc<crate::AuthenticatedClient>>,
+) -> Result<ResolvedDownloadSource, NativeSourceError> {
+    let (client, source, used_auth) = resolve_stream_with_retry(|| {
+        let auth = auth.clone();
+        async move {
+            match resolve_format_with_codec_fallback(
+                video_id,
+                quality,
+                preferred_codec,
+                allow_opus,
+                None,
+            )
+            .await
+            {
+                Ok((client, src)) => Ok((client, src, false)),
+                Err(error) if auth.is_some() && should_try_authenticated(&error) => {
+                    let (client, src) = resolve_format_with_codec_fallback(
+                        video_id,
+                        quality,
+                        preferred_codec,
+                        allow_opus,
+                        auth.as_deref(),
+                    )
+                    .await?;
+                    Ok((client, src, true))
+                }
+                Err(error) => Err(error),
+            }
+        }
+    })
+    .await?;
+
+    if source.codec != AudioCodec::Aac && !allow_opus {
+        return Err(NativeSourceError::UnsupportedCodec(source.codec));
+    }
+
+    let content_type = match source.codec {
+        AudioCodec::Aac => "audio/mp4",
+        AudioCodec::Opus => "audio/webm",
+    };
+    let refresh_id = video_id.to_owned();
+    let refresh_codec = Some(source.codec);
+    let refresh_length = source.length;
+    let refresh_auth = used_auth.then_some(auth).flatten();
+    let refresher: crate::native_range::UrlRefresher = std::sync::Arc::new(move |_| {
+        let id = refresh_id.clone();
+        let auth = refresh_auth.clone();
+        Box::pin(async move {
+            let scope = stream_scope(auth.as_deref()).ok()?;
+            invalidate_cached_stream(&id, &scope).await;
+            resolve_format_with_limit(&id, quality, refresh_codec, STREAM_LIMIT, auth.as_deref())
+                .await
+                .ok()
+                .and_then(|(_, fresh)| {
+                    (Some(fresh.codec) == refresh_codec && fresh.length == refresh_length)
+                        .then_some(fresh.url)
+                })
+        })
+    });
+
+    Ok(ResolvedDownloadSource {
+        client,
+        url: source.url,
+        length: source.length as u64,
+        content_type,
+        refresher,
+    })
+}
+
 async fn resolve_format_with_codec_fallback(
     video_id: &str,
     quality: AudioQuality,

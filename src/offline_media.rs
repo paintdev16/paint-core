@@ -116,6 +116,24 @@ pub enum OfflineMediaError {
     HttpStatus(u16),
     #[error("falló la descarga de medios")]
     Transport,
+    #[error("falló la conexión durante la descarga: {0}")]
+    TransportDetail(String),
+    #[error("se agotó el tiempo de espera durante la descarga: {0}")]
+    Timeout(String),
+    #[error("se requiere autorización para descargar esta fuente: {0}")]
+    AuthRequired(String),
+    #[error("la fuente de audio no está disponible: {0}")]
+    Unavailable(String),
+    #[error("formato de audio no compatible: {0}")]
+    UnsupportedFormat(String),
+    #[error("transferencia incompleta ({received} de {expected} bytes)")]
+    Incomplete { received: u64, expected: u64 },
+    #[error("espacio insuficiente (requiere {required} bytes, disponible {available} bytes)")]
+    InsufficientStorage { required: u64, available: u64 },
+    #[error("permiso denegado al escribir en almacenamiento local: {0}")]
+    PermissionDenied(String),
+    #[error("descarga cancelada")]
+    Cancelled,
     #[error("exportar en formato {0:?} requiere un transcodificador externo")]
     TranscoderRequired(ExportFormat),
     #[error("falló la transcodificación: {0}")]
@@ -265,6 +283,157 @@ impl OfflineMediaStore {
             Err(OfflineMediaError::Corrupt | OfflineMediaError::NotFound) => Ok(None),
             Err(error) => Err(error),
         }
+    }
+
+    /// Returns the storage root directory.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Returns remaining disk budget excluding any existing entry for `media_id`.
+    pub fn available_bytes(&self, media_id: &str) -> u64 {
+        self.available(media_id)
+    }
+
+    /// Returns the canonical temporary `.part` path for a resumable download.
+    pub fn part_path(&self, media_id: &str) -> PathBuf {
+        self.root.join(format!("{}.part", stable_file_name(media_id)))
+    }
+
+    /// Verifies a completed `.part` file incrementally (size + SHA-256), atomically
+    /// renames it into place, and updates `index.json`.
+    pub fn commit_part(
+        &self,
+        media_id: &str,
+        part_path: &Path,
+        expected_bytes: Option<u64>,
+        content_type: Option<String>,
+        automatic: bool,
+    ) -> Result<OfflineMediaItem, OfflineMediaError> {
+        if media_id.trim().is_empty()
+            || media_id.len() > 256
+            || media_id.chars().any(char::is_control)
+        {
+            return Err(OfflineMediaError::InvalidId);
+        }
+        let mut writing = self
+            .writing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !writing.insert(media_id.to_owned()) {
+            return Err(OfflineMediaError::Io(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "descarga en curso",
+            )));
+        }
+        drop(writing);
+        struct WritingGuard<'a> {
+            store: &'a OfflineMediaStore,
+            id: &'a str,
+        }
+        impl Drop for WritingGuard<'_> {
+            fn drop(&mut self) {
+                self.store
+                    .writing
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(self.id);
+            }
+        }
+        let _guard = WritingGuard {
+            store: self,
+            id: media_id,
+        };
+
+        let mut file = File::open(part_path).map_err(map_io_error)?;
+        let mut hash = Context::new(&SHA256);
+        let mut length = 0_u64;
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let read = file.read(&mut buf).map_err(map_io_error)?;
+            if read == 0 {
+                break;
+            }
+            length = length.saturating_add(read as u64);
+            hash.update(&buf[..read]);
+        }
+        if length == 0 {
+            return Err(OfflineMediaError::Corrupt);
+        }
+        if let Some(expected) = expected_bytes
+            && length != expected
+        {
+            return Err(OfflineMediaError::Incomplete {
+                received: length,
+                expected,
+            });
+        }
+        file.sync_all().map_err(map_io_error)?;
+        drop(file);
+
+        let file_name = stable_file_name(media_id);
+        let item = OfflineMediaItem {
+            media_id: media_id.to_owned(),
+            file_name: file_name.clone(),
+            bytes: length,
+            sha256: Some(hash.finish().as_ref().try_into().unwrap()),
+            content_type,
+            automatic,
+            stands_for: None,
+            videos: Vec::new(),
+            kept_for: Vec::new(),
+            list_folder: None,
+        };
+        let mut items = self
+            .items
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let used = items
+            .values()
+            .filter(|existing| existing.media_id != media_id)
+            .map(|existing| existing.bytes)
+            .sum::<u64>();
+        let available = self.max_bytes.saturating_sub(used);
+        if item.bytes > available {
+            return Err(OfflineMediaError::InsufficientStorage {
+                required: item.bytes,
+                available,
+            });
+        }
+        let final_path = self.root.join(&file_name);
+        fs::rename(part_path, &final_path).map_err(map_io_error)?;
+        let old = items.insert(media_id.to_owned(), item.clone());
+        if let Err(error) = self.persist(&items) {
+            if let Some(old) = old {
+                items.insert(media_id.to_owned(), old);
+            } else {
+                items.remove(media_id);
+            }
+            let _ = fs::remove_file(&final_path);
+            return Err(map_io_error(error));
+        }
+        crate::audio_cache::remove(media_id);
+        Ok(item)
+    }
+
+    /// Removes orphaned `.part` files that are not associated with any active or paused download.
+    pub fn cleanup_orphan_parts(&self, active_ids: &HashSet<String>) -> io::Result<usize> {
+        let keep: HashSet<String> = active_ids
+            .iter()
+            .map(|id| format!("{}.part", stable_file_name(id)))
+            .collect();
+        let mut removed = 0usize;
+        for entry in fs::read_dir(&self.root)? {
+            let entry = entry?;
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if name.ends_with(".part") && !keep.contains(&name) && entry.file_type()?.is_file() {
+                let _ = fs::remove_file(entry.path());
+                removed += 1;
+            }
+        }
+        Ok(removed)
     }
 
     fn available(&self, id: &str) -> u64 {
@@ -644,15 +813,16 @@ impl OfflineMediaStore {
             .get(url)
             .send()
             .await
-            .map_err(|_| OfflineMediaError::Transport)?;
+            .map_err(map_reqwest_error)?;
         if !response.status().is_success() {
             return Err(OfflineMediaError::HttpStatus(response.status().as_u16()));
         }
-        if response
-            .content_length()
-            .is_some_and(|length| length > available)
-        {
-            return Err(OfflineMediaError::LimitExceeded);
+        let expected_length = response.content_length();
+        if expected_length.is_some_and(|length| length > available) {
+            return Err(OfflineMediaError::InsufficientStorage {
+                required: expected_length.unwrap_or(0),
+                available,
+            });
         }
 
         let content_type = response
@@ -664,7 +834,8 @@ impl OfflineMediaStore {
         let mut file = OpenOptions::new()
             .create_new(true)
             .write(true)
-            .open(&pending.path)?;
+            .open(&pending.path)
+            .map_err(map_io_error)?;
         let mut response = response;
         let mut length = 0_u64;
         let mut hash = Context::new(&SHA256);
@@ -672,22 +843,34 @@ impl OfflineMediaStore {
             let chunk = match response.chunk().await {
                 Ok(Some(chunk)) => chunk,
                 Ok(None) => break,
-                Err(_) => {
+                Err(error) => {
                     drop(file);
-                    return Err(OfflineMediaError::Transport);
+                    return Err(map_reqwest_error(error));
                 }
             };
             length = length.saturating_add(chunk.len() as u64);
             if length > available {
                 drop(file);
-                return Err(OfflineMediaError::LimitExceeded);
+                return Err(OfflineMediaError::InsufficientStorage {
+                    required: length,
+                    available,
+                });
             }
             hash.update(&chunk);
-            file.write_all(&chunk)?;
+            file.write_all(&chunk).map_err(map_io_error)?;
         }
         if length == 0 {
             drop(file);
             return Err(OfflineMediaError::Corrupt);
+        }
+        if let Some(expected) = expected_length
+            && length != expected
+        {
+            drop(file);
+            return Err(OfflineMediaError::Incomplete {
+                received: length,
+                expected,
+            });
         }
         file.sync_all()?;
         drop(file);
@@ -1138,6 +1321,38 @@ fn stable_file_name(media_id: &str) -> String {
     }
     name.push_str(".media");
     name
+}
+
+pub(crate) fn map_reqwest_error(error: reqwest::Error) -> OfflineMediaError {
+    // Never include URLs, query parameters, or credentials in error diagnostics.
+    if error.is_timeout() {
+        return OfflineMediaError::Timeout("la red no respondió a tiempo".to_owned());
+    }
+    let reason = if error.is_connect() {
+        "error de conexión"
+    } else if error.is_body() {
+        "cuerpo de respuesta interrumpido"
+    } else if error.is_decode() {
+        "respuesta malformada"
+    } else if error.is_request() {
+        "solicitud HTTP inválida"
+    } else {
+        "error de transporte"
+    };
+    OfflineMediaError::TransportDetail(reason.to_owned())
+}
+
+pub(crate) fn map_io_error(error: io::Error) -> OfflineMediaError {
+    match error.kind() {
+        io::ErrorKind::PermissionDenied => {
+            OfflineMediaError::PermissionDenied(error.to_string())
+        }
+        io::ErrorKind::StorageFull => OfflineMediaError::InsufficientStorage {
+            required: 0,
+            available: 0,
+        },
+        _ => OfflineMediaError::Io(error),
+    }
 }
 
 #[cfg(test)]

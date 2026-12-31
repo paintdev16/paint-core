@@ -28,6 +28,7 @@ mod catalog_cache;
 mod client;
 #[cfg(feature = "native-youtube")]
 mod dash_audio;
+pub mod download_manager;
 pub mod heatmap;
 #[cfg(feature = "native-youtube")]
 mod hls_audio;
@@ -90,6 +91,10 @@ pub use client::{
 pub use client::{PersonalRadioContinuation, PersonalRadioPage};
 pub use client::{PlaylistVoting, SearchHistorySuggestion};
 pub use client::{TasteArtist, TasteProfile};
+pub use download_manager::{
+    DownloadEvent, DownloadItemSnapshot, DownloadManager, DownloadManagerConfig, DownloadRequest,
+    DownloadSource, DownloadState,
+};
 pub use home_feed::{
     ForgottenFavoritesConfig, HomeCompositionMode, HomeFeedCache, HomeFeedCacheConfig,
     HomeFeedCacheKey, HomeFeedChip, HomeFeedItem, HomeFeedPage, HomeFeedRequestToken,
