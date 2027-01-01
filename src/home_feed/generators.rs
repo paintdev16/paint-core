@@ -548,22 +548,23 @@ impl Default for SpeedDialPoolConfig {
             collection_quota: 6,
             related_quota: 6,
             max_per_artist_per_page: 2,
-            min_replace: 3,
-            max_replace: 6,
+            min_replace: 6,
+            max_replace: 9,
         }
     }
 }
 
+/// Dynamic runtime state passed to `build_speed_dial_pool_with_state`.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SpeedDialPoolState<'a> {
+    /// Recently evicted catalog IDs kept on cooldown so they do not immediately bounce back.
+    pub cooldown_ids: &'a [String],
+    /// User-pinned catalog IDs anchored at the front and never evicted during rotation.
+    pub pinned_ids: &'a [String],
+}
+
 /// Builds a semi-persistent `SpeedDial` pool strictly from real user history, user
 /// collections/mixes, and related tracks.
-///
-/// - Deduplicates by real catalog ID (`hit.dedup_key()`), never by normalized title, so
-///   distinct versions or remixes remain intact.
-/// - Enforces artist diversity per block of `config.page_size` (9) when alternatives exist.
-/// - When `previous_pool_ids` is non-empty and `seed > 0`, preserves the majority of
-///   still-valid entries and replaces only `min_replace..=max_replace` slots deterministically.
-/// - Returns `None` when there is no real user history (never invents data or substitutes
-///   public catalog items as user history).
 pub fn build_speed_dial_pool(
     history_tracks: &[Track],
     history_events: &[ListeningEvent],
@@ -571,6 +572,40 @@ pub fn build_speed_dial_pool(
     related_tracks: &[Track],
     previous_pool_ids: &[String],
     seed: u64,
+    config: &SpeedDialPoolConfig,
+) -> Option<HomeFeedSection> {
+    build_speed_dial_pool_with_state(
+        history_tracks,
+        history_events,
+        user_collections,
+        related_tracks,
+        previous_pool_ids,
+        seed,
+        SpeedDialPoolState::default(),
+        config,
+    )
+}
+
+/// Builds a semi-persistent `SpeedDial` pool with cooldown protection and pinned items.
+///
+/// - Deduplicates by real catalog ID (`hit.dedup_key()`), never by normalized title, so
+///   distinct versions or remixes remain intact.
+/// - Anchors `state.pinned_ids` at the front of page 1 and never evicts them.
+/// - When `previous_pool_ids` is non-empty and `seed > 0`, replaces `min_replace..=max_replace`
+///   unpinned slots (preferring candidates outside `state.cooldown_ids`) and deterministically
+///   shuffles unpinned positions across pages so surviving tiles move to new cells.
+/// - Enforces artist diversity per block of `config.page_size` (9) when alternatives exist.
+/// - Returns `None` when there is no real user history (never invents data or substitutes
+///   public catalog items as user history).
+#[allow(clippy::too_many_arguments)]
+pub fn build_speed_dial_pool_with_state(
+    history_tracks: &[Track],
+    history_events: &[ListeningEvent],
+    user_collections: &[CatalogRow],
+    related_tracks: &[Track],
+    previous_pool_ids: &[String],
+    seed: u64,
+    state: SpeedDialPoolState<'_>,
     config: &SpeedDialPoolConfig,
 ) -> Option<HomeFeedSection> {
     if history_tracks.is_empty() && history_events.is_empty() {
@@ -687,7 +722,7 @@ pub fn build_speed_dial_pool(
         }
     }
 
-    // Build full alternate pool so semi-persistent refreshes can swap 3..=6 fresh slots.
+    // Build full alternate pool so semi-persistent refreshes can swap 6..=9 fresh slots.
     let mut backup_pool: Vec<(String, HomeFeedItem, String)> = Vec::new();
     for item in overflow_history
         .into_iter()
@@ -708,12 +743,36 @@ pub fn build_speed_dial_pool(
     }
 
     let target = config.target_size.max(1);
-    let mut selected: Vec<(String, HomeFeedItem, String)> = if !previous_pool_ids.is_empty()
-        && seed > 0
-    {
-        let mut by_id: HashMap<String, (String, HomeFeedItem, String)> = ordered_candidates
+    let mut full_order: Vec<(String, HomeFeedItem, String)> = ordered_candidates;
+    full_order.extend(backup_pool);
+
+    // Extract pinned entries first so they stay anchored at the front and are never evicted.
+    let pinned_set: HashSet<&str> = state.pinned_ids.iter().map(String::as_str).collect();
+    let mut pinned_map: HashMap<String, (String, HomeFeedItem, String)> = HashMap::new();
+    let mut unpinned_pool: Vec<(String, HomeFeedItem, String)> = Vec::with_capacity(full_order.len());
+    for entry in full_order {
+        if pinned_set.contains(entry.0.as_str()) {
+            pinned_map.entry(entry.0.clone()).or_insert(entry);
+        } else {
+            unpinned_pool.push(entry);
+        }
+    }
+    let mut pinned_entries: Vec<(String, HomeFeedItem, String)> = Vec::new();
+    for pin_id in state.pinned_ids {
+        if let Some(entry) = pinned_map.remove(pin_id) {
+            pinned_entries.push(entry);
+        }
+        if pinned_entries.len() >= target {
+            break;
+        }
+    }
+
+    let unpinned_target = target.saturating_sub(pinned_entries.len());
+    let mut unpinned_selected: Vec<(String, HomeFeedItem, String)> = if unpinned_target == 0 {
+        Vec::new()
+    } else if !previous_pool_ids.is_empty() && seed > 0 {
+        let mut by_id: HashMap<String, (String, HomeFeedItem, String)> = unpinned_pool
             .into_iter()
-            .chain(backup_pool)
             .map(|entry| (entry.0.clone(), entry))
             .collect();
         let mut kept: Vec<(String, HomeFeedItem, String)> = Vec::new();
@@ -721,14 +780,23 @@ pub fn build_speed_dial_pool(
             if let Some(entry) = by_id.remove(prev_id) {
                 kept.push(entry);
             }
-            if kept.len() >= target {
+            if kept.len() >= unpinned_target {
                 break;
             }
         }
-        let mut fresh: Vec<(String, HomeFeedItem, String)> = by_id.into_values().collect();
-        fresh.sort_by(|a, b| a.0.cmp(&b.0));
+        let cooldown_set: HashSet<&str> = state.cooldown_ids.iter().map(String::as_str).collect();
+        let mut preferred_fresh: Vec<(String, HomeFeedItem, String)> = Vec::new();
+        let mut cooldown_fresh: Vec<(String, HomeFeedItem, String)> = Vec::new();
+        for entry in by_id.into_values() {
+            if cooldown_set.contains(entry.0.as_str()) {
+                cooldown_fresh.push(entry);
+            } else {
+                preferred_fresh.push(entry);
+            }
+        }
+        preferred_fresh.sort_by(|a, b| a.0.cmp(&b.0));
+        cooldown_fresh.sort_by(|a, b| a.0.cmp(&b.0));
 
-        // Deterministic partial replacement: swap out 3..=6 slots while preserving the majority.
         let mut rng = seed ^ 0x9e37_79b9_7f4a_7c15;
         let next = |state: &mut u64| -> u64 {
             let mut x = *state;
@@ -738,41 +806,73 @@ pub fn build_speed_dial_pool(
             *state = x;
             x
         };
+        let available_fresh = preferred_fresh.len() + cooldown_fresh.len();
         let span = config.max_replace.saturating_sub(config.min_replace) + 1;
         let replace_count = (config.min_replace + (next(&mut rng) as usize % span))
-            .min(fresh.len())
-            .min(kept.len() / 2);
+            .min(available_fresh)
+            .min(kept.len());
 
-        for i in 0..replace_count {
-            let slot = (next(&mut rng) as usize) % kept.len();
-            let pick = (next(&mut rng) as usize) % fresh.len();
-            let replacement = fresh.remove(pick);
-            let _ = i;
+        // Replace distinct slots deterministically, avoiding recently evicted items when possible.
+        let mut slot_indices: Vec<usize> = (0..kept.len()).collect();
+        for i in (1..slot_indices.len()).rev() {
+            let j = (next(&mut rng) as usize) % (i + 1);
+            slot_indices.swap(i, j);
+        }
+        for slot in slot_indices.into_iter().take(replace_count) {
+            let replacement = if !preferred_fresh.is_empty() {
+                let pick = (next(&mut rng) as usize) % preferred_fresh.len();
+                preferred_fresh.remove(pick)
+            } else {
+                let pick = (next(&mut rng) as usize) % cooldown_fresh.len();
+                cooldown_fresh.remove(pick)
+            };
             kept[slot] = replacement;
         }
-        while kept.len() < target && !fresh.is_empty() {
-            let pick = (next(&mut rng) as usize) % fresh.len();
-            kept.push(fresh.remove(pick));
+        while kept.len() < unpinned_target {
+            if !preferred_fresh.is_empty() {
+                let pick = (next(&mut rng) as usize) % preferred_fresh.len();
+                kept.push(preferred_fresh.remove(pick));
+            } else if !cooldown_fresh.is_empty() {
+                let pick = (next(&mut rng) as usize) % cooldown_fresh.len();
+                kept.push(cooldown_fresh.remove(pick));
+            } else {
+                break;
+            }
+        }
+        // Deterministically permute unpinned tiles across all 3 pages like YouTube Music.
+        for i in (1..kept.len()).rev() {
+            let j = (next(&mut rng) as usize) % (i + 1);
+            kept.swap(i, j);
         }
         kept
     } else {
-        let mut combined = ordered_candidates;
-        combined.extend(backup_pool);
-        combined.truncate(target);
-        combined
+        unpinned_pool.truncate(unpinned_target);
+        unpinned_pool
     };
 
-    // Enforce artist diversity per block of `config.page_size` (9) when alternatives exist.
+    // Enforce artist diversity per block of `config.page_size` (9) while keeping pinned tiles first.
     let page_size = config.page_size.max(1);
     let max_per_artist = config.max_per_artist_per_page.max(1);
-    let mut final_items: Vec<HomeFeedItem> = Vec::with_capacity(selected.len());
-    let mut remaining = std::mem::take(&mut selected);
+    let mut final_items: Vec<HomeFeedItem> =
+        Vec::with_capacity(pinned_entries.len() + unpinned_selected.len());
+    let mut remaining_pinned = std::mem::take(&mut pinned_entries);
+    let mut remaining_unpinned = std::mem::take(&mut unpinned_selected);
 
-    while !remaining.is_empty() {
+    while !remaining_pinned.is_empty() || !remaining_unpinned.is_empty() {
         let mut page_artists: HashMap<String, usize> = HashMap::new();
-        let mut deferred = Vec::new();
         let mut page_count = 0usize;
-        for entry in remaining {
+
+        while page_count < page_size && !remaining_pinned.is_empty() {
+            let entry = remaining_pinned.remove(0);
+            if !entry.2.is_empty() {
+                *page_artists.entry(entry.2.clone()).or_default() += 1;
+            }
+            final_items.push(entry.1);
+            page_count += 1;
+        }
+
+        let mut deferred = Vec::new();
+        for entry in remaining_unpinned {
             if page_count >= page_size {
                 deferred.push(entry);
                 continue;
@@ -789,18 +889,14 @@ pub fn build_speed_dial_pool(
             final_items.push(entry.1);
             page_count += 1;
         }
-        // If diversity rules left a page short and deferred items remain, backfill to avoid losing items.
+        // Backfill if diversity rules left a page short so no selected items are dropped.
         if page_count < page_size && !deferred.is_empty() {
-            let need = page_size - page_count;
-            let take = need.min(deferred.len());
+            let take = (page_size - page_count).min(deferred.len());
             for entry in deferred.drain(..take) {
                 final_items.push(entry.1);
             }
         }
-        if deferred.is_empty() {
-            break;
-        }
-        remaining = deferred;
+        remaining_unpinned = deferred;
     }
 
     if final_items.is_empty() {

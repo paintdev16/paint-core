@@ -191,9 +191,14 @@ struct SpeedDialPoolCache {
     collections: Vec<crate::CatalogRow>,
     related_tracks: Vec<Track>,
     previous_ids: Vec<String>,
+    recently_evicted_ids: VecDeque<String>,
+    pinned_ids: Vec<String>,
     refresh_seq: u64,
     sources_expires_at: Option<std::time::Instant>,
 }
+
+const SPEED_DIAL_COOLDOWN_CAP: usize = 18;
+const SPEED_DIAL_PIN_CAP: usize = 27;
 
 struct AndroidSdk {
     runtime: Runtime,
@@ -573,14 +578,18 @@ impl AndroidSdk {
             mut collections,
             mut related_tracks,
             previous_ids,
+            cooldown_ids,
+            pinned_ids,
         ) = {
             let mut cache = self
                 .speed_dial_cache
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             if cache.account_id.as_deref() != Some(account_id) {
+                let preserved_pins = std::mem::take(&mut cache.pinned_ids);
                 *cache = SpeedDialPoolCache {
                     account_id: Some(account_id.to_owned()),
+                    pinned_ids: preserved_pins,
                     ..Default::default()
                 };
             }
@@ -592,6 +601,8 @@ impl AndroidSdk {
                 cache.collections.clone(),
                 cache.related_tracks.clone(),
                 cache.previous_ids.clone(),
+                cache.recently_evicted_ids.iter().cloned().collect::<Vec<_>>(),
+                cache.pinned_ids.clone(),
             )
         };
 
@@ -599,16 +610,25 @@ impl AndroidSdk {
             let public_client = Arc::clone(&self.client);
             let auth_client = Arc::clone(auth);
             let fetched = self.runtime.block_on(async move {
-                let (hist_res, pl_res) = tokio::join!(
+                let (hist_res, pl_res, fav_res) = tokio::join!(
                     tokio::time::timeout(Duration::from_secs(4), auth_client.history_page(None)),
                     tokio::time::timeout(Duration::from_secs(4), auth_client.saved_playlists()),
+                    tokio::time::timeout(
+                        Duration::from_secs(3),
+                        auth_client.favorite_tracks_page(None)
+                    ),
                 );
 
                 let mut seen_tracks = std::collections::HashSet::new();
                 let mut tracks = Vec::new();
                 let mut events = Vec::new();
-                if let Ok(Ok(page)) = hist_res {
-                    for entry in page.entries {
+                fn push_history(
+                    entries: Vec<crate::library::HistoryEntry>,
+                    seen_tracks: &mut std::collections::HashSet<String>,
+                    tracks: &mut Vec<Track>,
+                    events: &mut Vec<crate::ListeningEvent>,
+                ) {
+                    for entry in entries {
                         let played_at_unix = entry
                             .played_at
                             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
@@ -627,11 +647,31 @@ impl AndroidSdk {
                     }
                 }
 
+                let mut next_history_cursor = None;
+                if let Ok(Ok(page)) = hist_res {
+                    next_history_cursor = page.continuation;
+                    push_history(page.entries, &mut seen_tracks, &mut tracks, &mut events);
+                }
+                if tracks.len() < 20
+                    && let Some(cursor) = next_history_cursor.filter(|c| !c.trim().is_empty())
+                    && let Ok(Ok(page2)) = tokio::time::timeout(
+                        Duration::from_secs(3),
+                        auth_client.history_page(Some(&cursor)),
+                    )
+                    .await
+                {
+                    push_history(page2.entries, &mut seen_tracks, &mut tracks, &mut events);
+                }
+
                 let mut cols = Vec::new();
+                let mut has_lm = false;
                 if let Ok(Ok(playlists)) = pl_res {
                     for summary in playlists.into_iter().take(12) {
                         if summary.browse_id.trim().is_empty() || summary.title.trim().is_empty() {
                             continue;
+                        }
+                        if summary.browse_id == "LM" || summary.browse_id == "VLLM" {
+                            has_lm = true;
                         }
                         cols.push(crate::CatalogRow {
                             hit: crate::SuggestionHit::Playlist(crate::PlaylistResult {
@@ -645,11 +685,29 @@ impl AndroidSdk {
                         });
                     }
                 }
+                if !has_lm
+                    && let Ok(Ok(fav_page)) = fav_res
+                    && let Some(first_fav) = fav_page.tracks.first()
+                {
+                    cols.insert(
+                        0,
+                        crate::CatalogRow {
+                            hit: crate::SuggestionHit::Playlist(crate::PlaylistResult {
+                                playlist_id: "LM".to_owned(),
+                                title: "Música que te gusta".to_owned(),
+                                author: Some("YouTube Music".to_owned()),
+                                thumbnails: first_fav.thumbnails.clone(),
+                            }),
+                            subtitle: None,
+                            credits_browse_id: None,
+                        },
+                    );
+                }
 
                 let mut seen_artists = std::collections::HashSet::new();
                 let mut seeds = Vec::new();
                 for track in &tracks {
-                    if seeds.len() >= 2 {
+                    if seeds.len() >= 4 {
                         break;
                     }
                     let artist_key = track
@@ -664,39 +722,31 @@ impl AndroidSdk {
 
                 let mut related = Vec::new();
                 let mut seen_related = seen_tracks;
-                match (seeds.first(), seeds.get(1)) {
-                    (Some(s1), Some(s2)) => {
-                        let (r1, r2) = tokio::join!(
-                            tokio::time::timeout(Duration::from_secs(3), public_client.radio(s1)),
-                            tokio::time::timeout(Duration::from_secs(3), public_client.radio(s2)),
-                        );
-                        for res in [r1, r2] {
-                            if let Ok(Ok(page)) = res {
-                                for track in page.tracks {
-                                    if !track.video_id.is_empty()
-                                        && seen_related.insert(track.video_id.clone())
-                                    {
-                                        related.push(track);
-                                    }
-                                }
-                            }
-                        }
+                let fetch_radio = |video_id: Option<&String>| {
+                    let client = Arc::clone(&public_client);
+                    let id = video_id.cloned();
+                    async move {
+                        let id = id?;
+                        tokio::time::timeout(Duration::from_secs(3), client.radio(&id))
+                            .await
+                            .ok()?
+                            .ok()
                     }
-                    (Some(s1), None) => {
-                        if let Ok(Ok(page)) =
-                            tokio::time::timeout(Duration::from_secs(3), public_client.radio(s1))
-                                .await
+                };
+                let (r1, r2, r3, r4) = tokio::join!(
+                    fetch_radio(seeds.first()),
+                    fetch_radio(seeds.get(1)),
+                    fetch_radio(seeds.get(2)),
+                    fetch_radio(seeds.get(3)),
+                );
+                for page in [r1, r2, r3, r4].into_iter().flatten() {
+                    for track in page.tracks {
+                        if !track.video_id.is_empty()
+                            && seen_related.insert(track.video_id.clone())
                         {
-                            for track in page.tracks {
-                                if !track.video_id.is_empty()
-                                    && seen_related.insert(track.video_id.clone())
-                                {
-                                    related.push(track);
-                                }
-                            }
+                            related.push(track);
                         }
                     }
-                    _ => {}
                 }
 
                 (tracks, events, cols, related)
@@ -755,13 +805,17 @@ impl AndroidSdk {
             }
         };
 
-        let section = crate::home_feed::generators::build_speed_dial_pool(
+        let section = crate::home_feed::generators::build_speed_dial_pool_with_state(
             &history_tracks,
             &history_events,
             &collections,
             &related_tracks,
             &previous_ids,
             effective_seed,
+            crate::home_feed::generators::SpeedDialPoolState {
+                cooldown_ids: &cooldown_ids,
+                pinned_ids: &pinned_ids,
+            },
             &crate::home_feed::generators::SpeedDialPoolConfig::default(),
         )?;
 
@@ -770,15 +824,69 @@ impl AndroidSdk {
             .iter()
             .map(|item| item.row.hit.dedup_key().1.to_owned())
             .collect();
+        let new_id_set: std::collections::HashSet<&str> =
+            new_ids.iter().map(String::as_str).collect();
         let mut cache = self
             .speed_dial_cache
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         if cache.account_id.as_deref() == Some(account_id) {
+            if force_refresh || seed > 0 {
+                for prev in &previous_ids {
+                    if !new_id_set.contains(prev.as_str()) {
+                        cache.recently_evicted_ids.retain(|id| id != prev);
+                        cache.recently_evicted_ids.push_back(prev.clone());
+                        while cache.recently_evicted_ids.len() > SPEED_DIAL_COOLDOWN_CAP {
+                            cache.recently_evicted_ids.pop_front();
+                        }
+                    }
+                }
+            }
             cache.previous_ids = new_ids;
         }
         Some(section)
     }
+}
+
+/// Replaces the in-memory pinned Speed Dial catalog IDs for the active session.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_com_paintcore_NativeBridge_nativeSetSpeedDialPins(
+    env: *mut JniEnv,
+    _class: JClass,
+    handle: JLong,
+    ids_json: JString,
+) -> JString {
+    let json = catch_json(|| {
+        let Some(sdk) = guard_handle(handle) else {
+            return err_json("closed", "handle inválido");
+        };
+        let raw = if ids_json.is_null() {
+            "[]".to_owned()
+        } else {
+            match unsafe { read_jstring(env, ids_json) } {
+                Ok(text) => text,
+                Err(e) => return err_json("invalid_arg", e),
+            }
+        };
+        let parsed: Vec<String> = match serde_json::from_str(&raw) {
+            Ok(list) => list,
+            Err(e) => return err_json("invalid_arg", format!("JSON inválido de pines: {e}")),
+        };
+        let mut seen = std::collections::HashSet::new();
+        let clean: Vec<String> = parsed
+            .into_iter()
+            .map(|id| id.trim().to_owned())
+            .filter(|id| !id.is_empty() && seen.insert(id.clone()))
+            .take(SPEED_DIAL_PIN_CAP)
+            .collect();
+        let count = clean.len();
+        sdk.speed_dial_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pinned_ids = clean;
+        ok_json(json!({ "pinnedCount": count }))
+    });
+    unsafe { write_jstring(env, &json) }
 }
 
 fn map_session_error(err: SessionError) -> (&'static str, String) {

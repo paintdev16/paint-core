@@ -1114,3 +1114,80 @@ fn local_speed_dial_fallback_is_inserted_at_index_zero_in_original_and_initial_p
         assert_eq!(out.sections[1].id, "ytm:videos");
     }
 }
+
+#[test]
+fn speed_dial_pool_respects_cooldown_pins_and_shuffles_unpinned_on_refresh() {
+    let config = SpeedDialPoolConfig::default();
+    assert_eq!(config.min_replace, 6);
+    assert_eq!(config.max_replace, 9);
+
+    let history: Vec<Track> = (0..30)
+        .map(|i| track(&format!("h_{i:02}"), &format!("H{i}"), &format!("Art{}", i % 15)))
+        .collect();
+    let related: Vec<Track> = (0..20)
+        .map(|i| track(&format!("r_{i:02}"), &format!("R{i}"), &format!("Rel{}", i % 10)))
+        .collect();
+    let pinned = vec!["h_29".to_owned(), "r_19".to_owned()];
+
+    let first = build_speed_dial_pool_with_state(
+        &history,
+        &[],
+        &[],
+        &related,
+        &[],
+        0,
+        SpeedDialPoolState {
+            cooldown_ids: &[],
+            pinned_ids: &pinned,
+        },
+        &config,
+    )
+    .unwrap();
+    let first_ids: Vec<String> = first
+        .items
+        .iter()
+        .map(|i| i.row.hit.dedup_key().1.to_owned())
+        .collect();
+    assert_eq!(first_ids.len(), 27);
+    assert_eq!(&first_ids[..2], ["h_29", "r_19"]);
+
+    // Put 10 fresh IDs on cooldown; preferred fresh candidates should be used instead.
+    let cooldown: Vec<String> = (18..28).map(|i| format!("h_{i:02}")).collect();
+    let second = build_speed_dial_pool_with_state(
+        &history,
+        &[],
+        &[],
+        &related,
+        &first_ids,
+        42,
+        SpeedDialPoolState {
+            cooldown_ids: &cooldown,
+            pinned_ids: &pinned,
+        },
+        &config,
+    )
+    .unwrap();
+    let second_ids: Vec<String> = second
+        .items
+        .iter()
+        .map(|i| i.row.hit.dedup_key().1.to_owned())
+        .collect();
+    // Pinned stay anchored at front and are never evicted.
+    assert_eq!(&second_ids[..2], ["h_29", "r_19"]);
+    // Replaced count sits in 6..=9 range.
+    let first_set: HashSet<&String> = first_ids.iter().collect();
+    let second_set: HashSet<&String> = second_ids.iter().collect();
+    let replaced = first_set.difference(&second_set).count();
+    assert!(
+        (6..=9).contains(&replaced),
+        "expected 6..=9 replaced, got {replaced}"
+    );
+    // Cooldown items stayed out because non-cooldown fresh candidates existed.
+    for cid in &cooldown {
+        if !first_ids.contains(cid) {
+            assert!(!second_ids.contains(cid), "cooldown id {cid} leaked back");
+        }
+    }
+    // Unpinned positions actually shuffled relative to first load.
+    assert_ne!(&first_ids[2..], &second_ids[2..]);
+}

@@ -16,7 +16,8 @@ pub use cache::{HomeFeedCache, HomeFeedCacheConfig, HomeFeedCacheKey, HomeFeedRe
 pub use classifier::{classify_section, normalize_match_text};
 pub use generators::{
     ForgottenFavoritesConfig, LocalMixConfig, QuickPicksConfig, SpeedDialPoolConfig,
-    build_forgotten_favorites, build_local_mixes, build_quick_picks, build_speed_dial_pool,
+    SpeedDialPoolState, build_forgotten_favorites, build_local_mixes, build_quick_picks,
+    build_speed_dial_pool, build_speed_dial_pool_with_state,
 };
 pub use rotation::{HomeRotationConfig, TimeOfDayBucket, compose_home_feed};
 
