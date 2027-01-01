@@ -525,3 +525,300 @@ pub(crate) fn edition_dedup_key(track: &Track) -> String {
         format!("{title}::{artist}")
     }
 }
+
+/// Configuration for the semi-persistent local Speed Dial pool (~27 items / 3 pages of 9).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpeedDialPoolConfig {
+    pub target_size: usize,
+    pub page_size: usize,
+    pub history_quota: usize,
+    pub collection_quota: usize,
+    pub related_quota: usize,
+    pub max_per_artist_per_page: usize,
+    pub min_replace: usize,
+    pub max_replace: usize,
+}
+
+impl Default for SpeedDialPoolConfig {
+    fn default() -> Self {
+        Self {
+            target_size: 27,
+            page_size: 9,
+            history_quota: 15,
+            collection_quota: 6,
+            related_quota: 6,
+            max_per_artist_per_page: 2,
+            min_replace: 3,
+            max_replace: 6,
+        }
+    }
+}
+
+/// Builds a semi-persistent `SpeedDial` pool strictly from real user history, user
+/// collections/mixes, and related tracks.
+///
+/// - Deduplicates by real catalog ID (`hit.dedup_key()`), never by normalized title, so
+///   distinct versions or remixes remain intact.
+/// - Enforces artist diversity per block of `config.page_size` (9) when alternatives exist.
+/// - When `previous_pool_ids` is non-empty and `seed > 0`, preserves the majority of
+///   still-valid entries and replaces only `min_replace..=max_replace` slots deterministically.
+/// - Returns `None` when there is no real user history (never invents data or substitutes
+///   public catalog items as user history).
+pub fn build_speed_dial_pool(
+    history_tracks: &[Track],
+    history_events: &[ListeningEvent],
+    user_collections: &[CatalogRow],
+    related_tracks: &[Track],
+    previous_pool_ids: &[String],
+    seed: u64,
+    config: &SpeedDialPoolConfig,
+) -> Option<HomeFeedSection> {
+    if history_tracks.is_empty() && history_events.is_empty() {
+        return None;
+    }
+
+    // Score history by frequency + recency from real events and list position.
+    let mut freq_by_id: HashMap<String, u64> = HashMap::new();
+    let mut last_played_by_id: HashMap<String, u64> = HashMap::new();
+    let mut event_tracks: HashMap<String, Track> = HashMap::new();
+    for event in history_events {
+        *freq_by_id.entry(event.video_id.clone()).or_default() += 1;
+        let last = last_played_by_id
+            .entry(event.video_id.clone())
+            .or_default();
+        if event.played_at_unix > *last {
+            *last = event.played_at_unix;
+        }
+        if let Some(title) = event.title.as_deref().filter(|t| !t.trim().is_empty()) {
+            event_tracks
+                .entry(event.video_id.clone())
+                .or_insert_with(|| Track {
+                    video_id: event.video_id.clone(),
+                    title: title.to_owned(),
+                    artists: event.artists.clone(),
+                    album_title: None,
+                    duration_seconds: None,
+                    thumbnails: Vec::new(),
+                    suggestion_details: None,
+                });
+        }
+    }
+
+    let mut history_map: HashMap<String, (u64, Track)> = HashMap::new();
+    for (idx, track) in history_tracks.iter().enumerate() {
+        let freq = freq_by_id.get(&track.video_id).copied().unwrap_or(1);
+        let recency_rank = history_tracks.len().saturating_sub(idx) as u64;
+        let ts_bonus = last_played_by_id
+            .get(&track.video_id)
+            .copied()
+            .unwrap_or(0)
+            / 86_400;
+        let score = freq.saturating_mul(20) + recency_rank + ts_bonus.min(500);
+        history_map
+            .entry(track.video_id.clone())
+            .and_modify(|(existing, _)| *existing = (*existing).max(score))
+            .or_insert_with(|| (score, track.clone()));
+    }
+    for (id, track) in event_tracks {
+        if history_map.contains_key(&id) {
+            continue;
+        }
+        let freq = freq_by_id.get(&id).copied().unwrap_or(1);
+        let ts_bonus = last_played_by_id.get(&id).copied().unwrap_or(0) / 86_400;
+        let score = freq.saturating_mul(20) + ts_bonus.min(500);
+        history_map.insert(id, (score, track));
+    }
+
+    if history_map.is_empty() {
+        return None;
+    }
+
+    let mut ranked_history: Vec<(u64, Track)> = history_map.into_values().collect();
+    ranked_history.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| a.1.video_id.cmp(&b.1.video_id))
+    });
+
+    // Gather deduplicated candidate pool keyed by real (kind, id) — never by title.
+    let mut seen_keys: HashSet<(u8, String)> = HashSet::new();
+    let mut ordered_candidates: Vec<(String, HomeFeedItem, String)> = Vec::new();
+    let mut push_item = |item: HomeFeedItem, quota_left: &mut usize| -> bool {
+        if *quota_left == 0 {
+            return false;
+        }
+        let (kind, id) = item.row.hit.dedup_key();
+        let id_owned = id.to_owned();
+        if id_owned.is_empty() || !seen_keys.insert((kind, id_owned.clone())) {
+            return false;
+        }
+        let artist_key = match &item.row.hit {
+            SuggestionHit::Track(t) => primary_artist_key(t),
+            SuggestionHit::Artist { title, .. } => normalize_match_text(title),
+            _ => String::new(),
+        };
+        ordered_candidates.push((id_owned, item, artist_key));
+        *quota_left -= 1;
+        true
+    };
+
+    let mut h_quota = config.history_quota;
+    let mut c_quota = config.collection_quota;
+    let mut r_quota = config.related_quota;
+
+    let mut overflow_history: Vec<HomeFeedItem> = Vec::new();
+    for (_, track) in ranked_history {
+        let item = track_to_home_item(track, None, true);
+        if !push_item(item.clone(), &mut h_quota) {
+            overflow_history.push(item);
+        }
+    }
+    let mut overflow_collections: Vec<HomeFeedItem> = Vec::new();
+    for row in user_collections {
+        let item = HomeFeedItem::from(row);
+        if !push_item(item.clone(), &mut c_quota) {
+            overflow_collections.push(item);
+        }
+    }
+    let mut overflow_related: Vec<HomeFeedItem> = Vec::new();
+    for track in related_tracks {
+        let item = track_to_home_item(track.clone(), None, true);
+        if !push_item(item.clone(), &mut r_quota) {
+            overflow_related.push(item);
+        }
+    }
+
+    // Build full alternate pool so semi-persistent refreshes can swap 3..=6 fresh slots.
+    let mut backup_pool: Vec<(String, HomeFeedItem, String)> = Vec::new();
+    for item in overflow_history
+        .into_iter()
+        .chain(overflow_collections)
+        .chain(overflow_related)
+    {
+        let (kind, id) = item.row.hit.dedup_key();
+        let id_owned = id.to_owned();
+        if id_owned.is_empty() || !seen_keys.insert((kind, id_owned.clone())) {
+            continue;
+        }
+        let artist_key = match &item.row.hit {
+            SuggestionHit::Track(t) => primary_artist_key(t),
+            SuggestionHit::Artist { title, .. } => normalize_match_text(title),
+            _ => String::new(),
+        };
+        backup_pool.push((id_owned, item, artist_key));
+    }
+
+    let target = config.target_size.max(1);
+    let mut selected: Vec<(String, HomeFeedItem, String)> = if !previous_pool_ids.is_empty()
+        && seed > 0
+    {
+        let mut by_id: HashMap<String, (String, HomeFeedItem, String)> = ordered_candidates
+            .into_iter()
+            .chain(backup_pool)
+            .map(|entry| (entry.0.clone(), entry))
+            .collect();
+        let mut kept: Vec<(String, HomeFeedItem, String)> = Vec::new();
+        for prev_id in previous_pool_ids {
+            if let Some(entry) = by_id.remove(prev_id) {
+                kept.push(entry);
+            }
+            if kept.len() >= target {
+                break;
+            }
+        }
+        let mut fresh: Vec<(String, HomeFeedItem, String)> = by_id.into_values().collect();
+        fresh.sort_by(|a, b| a.0.cmp(&b.0));
+
+        // Deterministic partial replacement: swap out 3..=6 slots while preserving the majority.
+        let mut rng = seed ^ 0x9e37_79b9_7f4a_7c15;
+        let next = |state: &mut u64| -> u64 {
+            let mut x = *state;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            *state = x;
+            x
+        };
+        let span = config.max_replace.saturating_sub(config.min_replace) + 1;
+        let replace_count = (config.min_replace + (next(&mut rng) as usize % span))
+            .min(fresh.len())
+            .min(kept.len() / 2);
+
+        for i in 0..replace_count {
+            let slot = (next(&mut rng) as usize) % kept.len();
+            let pick = (next(&mut rng) as usize) % fresh.len();
+            let replacement = fresh.remove(pick);
+            let _ = i;
+            kept[slot] = replacement;
+        }
+        while kept.len() < target && !fresh.is_empty() {
+            let pick = (next(&mut rng) as usize) % fresh.len();
+            kept.push(fresh.remove(pick));
+        }
+        kept
+    } else {
+        let mut combined = ordered_candidates;
+        combined.extend(backup_pool);
+        combined.truncate(target);
+        combined
+    };
+
+    // Enforce artist diversity per block of `config.page_size` (9) when alternatives exist.
+    let page_size = config.page_size.max(1);
+    let max_per_artist = config.max_per_artist_per_page.max(1);
+    let mut final_items: Vec<HomeFeedItem> = Vec::with_capacity(selected.len());
+    let mut remaining = std::mem::take(&mut selected);
+
+    while !remaining.is_empty() {
+        let mut page_artists: HashMap<String, usize> = HashMap::new();
+        let mut deferred = Vec::new();
+        let mut page_count = 0usize;
+        for entry in remaining {
+            if page_count >= page_size {
+                deferred.push(entry);
+                continue;
+            }
+            let artist = &entry.2;
+            if !artist.is_empty() && page_artists.get(artist).copied().unwrap_or(0) >= max_per_artist
+            {
+                deferred.push(entry);
+                continue;
+            }
+            if !artist.is_empty() {
+                *page_artists.entry(artist.clone()).or_default() += 1;
+            }
+            final_items.push(entry.1);
+            page_count += 1;
+        }
+        // If diversity rules left a page short and deferred items remain, backfill to avoid losing items.
+        if page_count < page_size && !deferred.is_empty() {
+            let need = page_size - page_count;
+            let take = need.min(deferred.len());
+            for entry in deferred.drain(..take) {
+                final_items.push(entry.1);
+            }
+        }
+        if deferred.is_empty() {
+            break;
+        }
+        remaining = deferred;
+    }
+
+    if final_items.is_empty() {
+        return None;
+    }
+
+    Some(HomeFeedSection {
+        id: "local:speed_dial".to_owned(),
+        title: Some("Speed dial".to_owned()),
+        subtitle: None,
+        thumbnail: None,
+        own: true,
+        kind: HomeSectionKind::SpeedDial,
+        presentation: HomeSectionPresentation::MultiRowHorizontalList,
+        items_per_column: Some(3),
+        navigation: None,
+        provenance: HomeSectionProvenance::LocalGenerated,
+        raw_renderer: None,
+        items: final_items,
+    })
+}

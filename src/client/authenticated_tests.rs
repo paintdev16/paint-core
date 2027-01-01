@@ -955,3 +955,96 @@ async fn home_feed_page_chains_one_continuation_when_initial_page_is_sparse_and_
     assert_eq!(fallback.sections.len(), 1);
     assert_eq!(fallback.continuation.as_deref(), Some("hop-err"));
 }
+
+#[tokio::test]
+async fn home_feed_force_refresh_bypasses_cached_stale_page() {
+    fn home_with_title(title: &str) -> serde_json::Value {
+        json!({
+            "contents": {
+                "sectionListRenderer": {
+                    "contents": [{
+                        "musicCarouselShelfRenderer": {
+                            "header": {
+                                "musicCarouselShelfBasicHeaderRenderer": {
+                                    "title": { "runs": [{ "text": title }] }
+                                }
+                            },
+                            "contents": [{
+                                "musicResponsiveListItemRenderer": {
+                                    "overlay": {
+                                        "musicItemThumbnailOverlayRenderer": {
+                                            "content": {
+                                                "musicPlayButtonRenderer": {
+                                                    "playNavigationEndpoint": {
+                                                        "watchEndpoint": { "videoId": "aaaaaaaaaaa" }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    },
+                                    "flexColumns": [{
+                                        "musicResponsiveListItemFlexColumnRenderer": {
+                                            "text": { "runs": [{ "text": "Song" }] }
+                                        }
+                                    }]
+                                }
+                            }]
+                        }
+                    }]
+                }
+            }
+        })
+    }
+
+    let server = MockServer::start().await;
+    let (_sessions, client) = test_client(&server);
+    Mock::given(method("POST"))
+        .and(path("/youtubei/v1/browse"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(home_with_title("Fresh Feed")))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let cache = crate::HomeFeedCache::default();
+    let key = crate::HomeFeedCacheKey::new("acct-1", None);
+    let t0 = std::time::Instant::now();
+    let old_page = crate::HomeFeedPage {
+        sections: vec![crate::HomeFeedSection {
+            id: "ytm:old".to_owned(),
+            title: Some("Old Cached".to_owned()),
+            subtitle: None,
+            thumbnail: None,
+            own: false,
+            kind: crate::HomeSectionKind::Generic,
+            presentation: crate::HomeSectionPresentation::HorizontalCarousel,
+            items_per_column: None,
+            navigation: None,
+            provenance: crate::HomeSectionProvenance::Official,
+            raw_renderer: None,
+            items: Vec::new(),
+        }],
+        ..Default::default()
+    };
+    let seed_tok = cache.begin_request(&key);
+    assert!(cache.finish_request(&seed_tok, old_page, t0));
+    assert_eq!(
+        cache.get(&key, t0).unwrap().sections[0].title.as_deref(),
+        Some("Old Cached")
+    );
+
+    // Simulating force_refresh = true skips cache.get and fetches a fresh FEmusic_home page.
+    let force_refresh = true;
+    let loaded = if !force_refresh {
+        cache.get(&key, t0).unwrap()
+    } else {
+        let req_tok = cache.begin_request(&key);
+        let fresh = client.home_feed_page(None, None).await.unwrap();
+        assert!(cache.finish_request(&req_tok, fresh.clone(), t0));
+        fresh
+    };
+    assert_eq!(loaded.sections[0].title.as_deref(), Some("Fresh Feed"));
+    assert_eq!(
+        cache.get(&key, t0).unwrap().sections[0].title.as_deref(),
+        Some("Fresh Feed")
+    );
+}

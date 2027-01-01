@@ -100,7 +100,7 @@ pub use home_feed::{
     HomeFeedCacheKey, HomeFeedChip, HomeFeedItem, HomeFeedPage, HomeFeedRequestToken,
     HomeFeedSection, HomeRotationConfig, HomeSectionKind, HomeSectionNavigation,
     HomeSectionPresentation, HomeSectionProvenance, LocalMixConfig, QuickPicksConfig,
-    TimeOfDayBucket,
+    SpeedDialPoolConfig, TimeOfDayBucket,
 };
 pub use listening_stats::{ListeningEvent, ListeningStatsStore, ListeningSummary};
 pub use music_link::{MusicLink, MusicLinkError};

@@ -749,3 +749,281 @@ fn personalized_seed_zero_preserves_order_and_items_without_rotate_left() {
         ["ytm:albums", "ytm:quick_picks", "ytm:mix1", "ytm:forgotten"]
     );
 }
+
+#[test]
+fn parses_official_speed_dial_with_27_items_keeping_same_title_distinct_ids() {
+    let mut items = Vec::new();
+    for i in 0..27 {
+        // First two items intentionally share the exact same title with different IDs (versions/remixes).
+        let title = if i < 2 {
+            "Same Title".to_owned()
+        } else {
+            format!("Track {i}")
+        };
+        items.push(carousel_item(
+            &format!("id_{i:08}"),
+            &title,
+            &format!("Artist {}", i % 10),
+        ));
+    }
+    let payload = json!({
+        "contents": {
+            "sectionListRenderer": {
+                "contents": [{
+                    "musicCarouselShelfRenderer": {
+                        "numItemsPerColumn": "3",
+                        "header": {
+                            "musicCarouselShelfBasicHeaderRenderer": {
+                                "title": { "runs": [{ "text": "Acceso rápido" }] }
+                            }
+                        },
+                        "contents": items
+                    }
+                }]
+            }
+        }
+    });
+    let (page, _) =
+        crate::parser::parse_rich_home_page(&serde_json::to_vec(&payload).unwrap()).unwrap();
+    assert_eq!(page.sections.len(), 1);
+    let sd = &page.sections[0];
+    assert_eq!(sd.kind, HomeSectionKind::SpeedDial);
+    assert_eq!(sd.items.len(), 27);
+    let ids: HashSet<&str> = sd
+        .items
+        .iter()
+        .map(|item| item.row.hit.dedup_key().1)
+        .collect();
+    assert_eq!(ids.len(), 27);
+    assert!(ids.contains("id_00000000"));
+    assert!(ids.contains("id_00000001"));
+}
+
+#[test]
+fn personalized_anchors_speed_dial_at_index_zero_and_rotates_partially_on_refresh() {
+    let sd_items: Vec<HomeFeedItem> = (0..27)
+        .map(|i| {
+            HomeFeedItem::from(&crate::CatalogRow {
+                hit: SuggestionHit::Track(track(
+                    &format!("sd_{i:02}"),
+                    &format!("Song {i}"),
+                    &format!("Artist {}", i % 6),
+                )),
+                subtitle: None,
+                credits_browse_id: None,
+            })
+        })
+        .collect();
+    let other_items: Vec<HomeFeedItem> = (0..5)
+        .map(|i| {
+            HomeFeedItem::from(&crate::CatalogRow {
+                hit: SuggestionHit::Track(track(&format!("other_{i}"), &format!("O{i}"), "OA")),
+                subtitle: None,
+                credits_browse_id: None,
+            })
+        })
+        .collect();
+    let official = HomeFeedPage {
+        chips: Vec::new(),
+        sections: vec![
+            HomeFeedSection {
+                id: "ytm:quick_picks".to_owned(),
+                title: Some("Quick Picks".to_owned()),
+                subtitle: None,
+                thumbnail: None,
+                own: true,
+                kind: HomeSectionKind::QuickPicks,
+                presentation: HomeSectionPresentation::MultiRowHorizontalList,
+                items_per_column: Some(4),
+                navigation: None,
+                provenance: HomeSectionProvenance::Official,
+                raw_renderer: None,
+                items: other_items.clone(),
+            },
+            HomeFeedSection {
+                id: "ytm:speed_dial".to_owned(),
+                title: Some("Speed dial".to_owned()),
+                subtitle: None,
+                thumbnail: None,
+                own: true,
+                kind: HomeSectionKind::SpeedDial,
+                presentation: HomeSectionPresentation::MultiRowHorizontalList,
+                items_per_column: Some(3),
+                navigation: None,
+                provenance: HomeSectionProvenance::Official,
+                raw_renderer: None,
+                items: sd_items.clone(),
+            },
+            HomeFeedSection {
+                id: "ytm:supermix".to_owned(),
+                title: Some("My Supermix".to_owned()),
+                subtitle: None,
+                thumbnail: None,
+                own: true,
+                kind: HomeSectionKind::MySupermix,
+                presentation: HomeSectionPresentation::HorizontalCarousel,
+                items_per_column: None,
+                navigation: None,
+                provenance: HomeSectionProvenance::Official,
+                raw_renderer: None,
+                items: other_items,
+            },
+        ],
+        continuation: None,
+        composition_mode: HomeCompositionMode::Original,
+        stale: false,
+    };
+
+    // seed == 0 keeps exact official order (Quick Picks first, SpeedDial untouched).
+    let initial = compose_home_feed(
+        &official,
+        Vec::new(),
+        &HashSet::new(),
+        &HomeRotationConfig {
+            mode: HomeCompositionMode::Personalized,
+            seed: 0,
+            ..Default::default()
+        },
+    );
+    assert_eq!(initial.sections[0].id, "ytm:quick_picks");
+    assert_eq!(initial.sections[1].id, "ytm:speed_dial");
+    assert_eq!(initial.sections[1].items.len(), 27);
+    assert_eq!(initial.sections[1].items[0].row.hit.dedup_key().1, "sd_00");
+
+    // seed > 0 anchors SpeedDial at index 0, preserves all 27 items, rotates partially,
+    // and keeps artist clustering bounded on the first page of 9.
+    for seed in [1u64, 7, 42, 99] {
+        let out = compose_home_feed(
+            &official,
+            Vec::new(),
+            &HashSet::new(),
+            &HomeRotationConfig {
+                mode: HomeCompositionMode::Personalized,
+                seed,
+                ..Default::default()
+            },
+        );
+        assert_eq!(out.sections[0].kind, HomeSectionKind::SpeedDial);
+        assert_eq!(out.sections[0].items.len(), 27);
+        let original_front: HashSet<&str> = sd_items[..9]
+            .iter()
+            .map(|i| i.row.hit.dedup_key().1)
+            .collect();
+        let new_front: HashSet<&str> = out.sections[0].items[..9]
+            .iter()
+            .map(|i| i.row.hit.dedup_key().1)
+            .collect();
+        let kept = original_front.intersection(&new_front).count();
+        assert!(kept >= 3 && kept <= 9, "seed={seed} kept={kept}");
+        // All 27 distinct IDs remain intact.
+        let all_ids: HashSet<&str> = out.sections[0]
+            .items
+            .iter()
+            .map(|i| i.row.hit.dedup_key().1)
+            .collect();
+        assert_eq!(all_ids.len(), 27);
+        // No artist exceeds 2 entries on the first page of 9.
+        let mut counts = std::collections::HashMap::<String, usize>::new();
+        for item in &out.sections[0].items[..9] {
+            if let SuggestionHit::Track(t) = &item.row.hit {
+                *counts.entry(t.artists[0].clone()).or_default() += 1;
+            }
+        }
+        assert!(counts.values().all(|&c| c <= 2), "counts={counts:?}");
+    }
+}
+
+#[test]
+fn build_speed_dial_pool_respects_empty_history_semi_persistence_and_artist_diversity() {
+    let config = SpeedDialPoolConfig::default();
+
+    // Without real user history, never invent data or emit public collections.
+    let collections: Vec<crate::CatalogRow> = (0..6)
+        .map(|i| crate::CatalogRow {
+            hit: SuggestionHit::Playlist(crate::PlaylistResult {
+                playlist_id: if i == 0 {
+                    "LM".to_owned()
+                } else {
+                    format!("RDTMAK5uy_mix{i}")
+                },
+                title: format!("Mix {i}"),
+                author: None,
+                thumbnails: Vec::new(),
+            }),
+            subtitle: None,
+            credits_browse_id: None,
+        })
+        .collect();
+    assert!(
+        build_speed_dial_pool(&[], &[], &collections, &[], &[], 1, &config).is_none()
+    );
+
+    let history_tracks: Vec<Track> = (0..22)
+        .map(|i| {
+            let title = if i < 2 {
+                "Duplicate Title".to_owned()
+            } else {
+                format!("Hist {i}")
+            };
+            track(&format!("h_{i:02}"), &title, &format!("Art {}", i % 11))
+        })
+        .collect();
+    let related_tracks: Vec<Track> = (0..12)
+        .map(|i| track(&format!("r_{i:02}"), &format!("Rel {i}"), &format!("RelArt {i}")))
+        .collect();
+
+    let first_pool = build_speed_dial_pool(
+        &history_tracks,
+        &[],
+        &collections,
+        &related_tracks,
+        &[],
+        0,
+        &config,
+    )
+    .unwrap();
+    assert_eq!(first_pool.kind, HomeSectionKind::SpeedDial);
+    assert_eq!(first_pool.provenance, HomeSectionProvenance::LocalGenerated);
+    assert_eq!(first_pool.items.len(), 27);
+    let first_ids: Vec<String> = first_pool
+        .items
+        .iter()
+        .map(|i| i.row.hit.dedup_key().1.to_owned())
+        .collect();
+    // Both distinct IDs with the same title survive ID-based deduplication.
+    assert!(first_ids.contains(&"h_00".to_owned()));
+    assert!(first_ids.contains(&"h_01".to_owned()));
+    // First block of 9 enforces <= 2 per artist.
+    let mut page_artists = std::collections::HashMap::<String, usize>::new();
+    for item in &first_pool.items[..9] {
+        if let SuggestionHit::Track(t) = &item.row.hit {
+            *page_artists.entry(t.artists[0].clone()).or_default() += 1;
+        }
+    }
+    assert!(page_artists.values().all(|&c| c <= 2));
+
+    // Subsequent refresh with seed > 0 keeps the majority and swaps 3..=6 slots.
+    let next_pool = build_speed_dial_pool(
+        &history_tracks,
+        &[],
+        &collections,
+        &related_tracks,
+        &first_ids,
+        77,
+        &config,
+    )
+    .unwrap();
+    let next_set: HashSet<String> = next_pool
+        .items
+        .iter()
+        .map(|i| i.row.hit.dedup_key().1.to_owned())
+        .collect();
+    let first_set: HashSet<String> = first_ids.iter().cloned().collect();
+    let replaced = first_set.difference(&next_set).count();
+    assert!(
+        (config.min_replace..=config.max_replace).contains(&replaced),
+        "expected {}-{} replacements, got {replaced}",
+        config.min_replace,
+        config.max_replace
+    );
+}

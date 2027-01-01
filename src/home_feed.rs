@@ -15,8 +15,8 @@ use crate::{CatalogRow, HomeChip, HomePage, HomeSection, SuggestionHit, TrackThu
 pub use cache::{HomeFeedCache, HomeFeedCacheConfig, HomeFeedCacheKey, HomeFeedRequestToken};
 pub use classifier::{classify_section, normalize_match_text};
 pub use generators::{
-    ForgottenFavoritesConfig, LocalMixConfig, QuickPicksConfig, build_forgotten_favorites,
-    build_local_mixes, build_quick_picks,
+    ForgottenFavoritesConfig, LocalMixConfig, QuickPicksConfig, SpeedDialPoolConfig,
+    build_forgotten_favorites, build_local_mixes, build_quick_picks, build_speed_dial_pool,
 };
 pub use rotation::{HomeRotationConfig, TimeOfDayBucket, compose_home_feed};
 

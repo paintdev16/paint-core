@@ -96,35 +96,52 @@ pub fn compose_home_feed(
     let time_bucket = config.hour_of_day.map(TimeOfDayBucket::from_hour);
     let mut rng = Xorshift64::new(config.seed);
 
-    let mut scored: Vec<(i64, usize, HomeFeedSection)> = pool
-        .into_iter()
-        .enumerate()
-        .map(|(original_index, mut section)| {
-            let base = section_priority(&section.kind, time_bucket);
-            let rotation_jitter = (rng.next_u64() % 25) as i64;
-            let novelty_bonus = if previously_shown_section_ids.contains(&section.id) {
-                -12
-            } else {
-                10
-            };
-            // Gently rotate items inside non-empty multi-item sections only on explicit refresh.
-            if section.items.len() > 3 {
-                let shift = (rng.next_u64() as usize) % section.items.len().min(3);
-                if shift > 0 {
-                    section.items.rotate_left(shift);
-                }
-            }
-            let score = base + novelty_bonus + rotation_jitter;
-            (score, original_index, section)
-        })
-        .collect();
+    let mut speed_dial_section: Option<HomeFeedSection> = None;
+    let mut others = Vec::new();
+    for (original_index, mut section) in pool.into_iter().enumerate() {
+        if section.kind == HomeSectionKind::SpeedDial && speed_dial_section.is_none() {
+            // Keep SpeedDial anchored at index 0 and rotate its internal pool partially
+            // without losing items or forcing the currently playing track into it.
+            rotate_speed_dial_items(&mut section.items, &mut rng);
+            speed_dial_section = Some(section);
+            continue;
+        }
+        let base = section_priority(&section.kind, time_bucket);
+        let rotation_jitter = (rng.next_u64() % 25) as i64;
+        let novelty_bonus = if previously_shown_section_ids.contains(&section.id) {
+            -12
+        } else {
+            10
+        };
+        // Gently shift opening cards inside multi-item sections on explicit refresh
+        // without losing items or performing a destructive shuffle.
+        if section.items.len() > 3 {
+            let len = section.items.len();
+            let max_shift = len.min(3);
+            let shift = 1 + ((rng.next_u64() as usize) % max_shift);
+            section.items.rotate_left(shift % len);
+        }
+        let score = base + novelty_bonus + rotation_jitter;
+        others.push((score, original_index, section));
+    }
 
-    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    others.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
 
     let mut track_counts: std::collections::HashMap<String, usize> =
         std::collections::HashMap::new();
     let mut result_sections = Vec::new();
-    for (_, _, mut section) in scored {
+    if let Some(speed_dial) = speed_dial_section
+        && config.max_sections > 0
+    {
+        for item in &speed_dial.items {
+            if let SuggestionHit::Track(track) = &item.row.hit {
+                *track_counts.entry(track.video_id.clone()).or_default() += 1;
+            }
+        }
+        result_sections.push(speed_dial);
+    }
+
+    for (_, _, mut section) in others {
         if result_sections.len() >= config.max_sections {
             break;
         }
@@ -155,6 +172,73 @@ pub fn compose_home_feed(
         continuation: official.continuation.clone(),
         composition_mode: HomeCompositionMode::Personalized,
         stale: official.stale,
+    }
+}
+
+/// Applies deterministic partial rotation inside a Speed Dial pool while preserving
+/// every item and limiting same-artist clustering inside the first page of 9 cards.
+fn rotate_speed_dial_items(items: &mut [super::HomeFeedItem], rng: &mut Xorshift64) {
+    const PAGE_SIZE: usize = 9;
+    const MAX_PER_ARTIST_FIRST_PAGE: usize = 2;
+
+    if items.len() <= 1 {
+        return;
+    }
+
+    if items.len() > PAGE_SIZE {
+        // Rotate a bounded fraction of the pool into the front page so most cards remain
+        // visible in adjacent cells while refreshing a few slots per pull-to-refresh.
+        let tail_len = items.len() - PAGE_SIZE;
+        let swaps = ((rng.next_u64() as usize) % 4 + 3).min(tail_len).min(PAGE_SIZE);
+        for _ in 0..swaps {
+            let front_idx = (rng.next_u64() as usize) % PAGE_SIZE;
+            let back_idx = PAGE_SIZE + ((rng.next_u64() as usize) % tail_len);
+            items.swap(front_idx, back_idx);
+        }
+    } else {
+        let shift = 1 + ((rng.next_u64() as usize) % (items.len() - 1).min(3));
+        items.rotate_left(shift);
+    }
+
+    // Rebalance the first page so a single artist does not dominate the visible 3x3 grid
+    // whenever diverse candidates exist later in the pool.
+    let page_len = items.len().min(PAGE_SIZE);
+    let mut artist_counts: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    for i in 0..page_len {
+        let artist_key = item_artist_key(&items[i]);
+        if artist_key.is_empty() {
+            continue;
+        }
+        let count = artist_counts.get(&artist_key).copied().unwrap_or(0);
+        if count < MAX_PER_ARTIST_FIRST_PAGE {
+            artist_counts.insert(artist_key, count + 1);
+            continue;
+        }
+        if let Some(swap_idx) = ((page_len)..items.len()).find(|&j| {
+            let candidate_artist = item_artist_key(&items[j]);
+            candidate_artist.is_empty()
+                || artist_counts.get(&candidate_artist).copied().unwrap_or(0)
+                    < MAX_PER_ARTIST_FIRST_PAGE
+        }) {
+            items.swap(i, swap_idx);
+            let new_artist = item_artist_key(&items[i]);
+            if !new_artist.is_empty() {
+                *artist_counts.entry(new_artist).or_default() += 1;
+            }
+        }
+    }
+}
+
+fn item_artist_key(item: &super::HomeFeedItem) -> String {
+    match &item.row.hit {
+        SuggestionHit::Track(track) => track
+            .artists
+            .first()
+            .map(|a| super::classifier::normalize_match_text(a))
+            .unwrap_or_default(),
+        SuggestionHit::Artist { title, .. } => super::classifier::normalize_match_text(title),
+        _ => String::new(),
     }
 }
 
