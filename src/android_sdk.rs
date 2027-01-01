@@ -183,6 +183,18 @@ fn zeroize_bytes(bytes: &mut [u8]) {
     compiler_fence(Ordering::SeqCst);
 }
 
+#[derive(Default)]
+struct SpeedDialPoolCache {
+    account_id: Option<String>,
+    history_tracks: Vec<Track>,
+    history_events: Vec<crate::ListeningEvent>,
+    collections: Vec<crate::CatalogRow>,
+    related_tracks: Vec<Track>,
+    previous_ids: Vec<String>,
+    refresh_seq: u64,
+    sources_expires_at: Option<std::time::Instant>,
+}
+
 struct AndroidSdk {
     runtime: Runtime,
     client: Arc<Client>,
@@ -192,6 +204,7 @@ struct AndroidSdk {
     auth: Arc<Mutex<Option<ActiveAccount>>>,
     cursors: AuthCursors,
     home_cache: crate::HomeFeedCache,
+    speed_dial_cache: Mutex<SpeedDialPoolCache>,
     lyrics_offsets: Mutex<crate::LyricsOffsetStore>,
     lyrics_offsets_path: Mutex<Option<PathBuf>>,
     offline_store: Mutex<Option<Arc<OfflineMediaStore>>>,
@@ -241,6 +254,7 @@ impl AndroidSdk {
             auth: Arc::new(Mutex::new(None)),
             cursors: AuthCursors::default(),
             home_cache: crate::HomeFeedCache::default(),
+            speed_dial_cache: Mutex::new(SpeedDialPoolCache::default()),
             lyrics_offsets: Mutex::new(crate::LyricsOffsetStore::new()),
             lyrics_offsets_path: Mutex::new(None),
             offline_store: Mutex::new(None),
@@ -379,6 +393,10 @@ impl AndroidSdk {
         let client = result?;
         self.cursors.clear();
         self.home_cache.clear();
+        *self
+            .speed_dial_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = SpeedDialPoolCache::default();
         *self.auth.lock().unwrap_or_else(PoisonError::into_inner) = Some(ActiveAccount {
             client: Arc::clone(&client),
             account_id: account_id.clone(),
@@ -403,6 +421,10 @@ impl AndroidSdk {
     fn sign_out(&self) {
         self.cursors.clear();
         self.home_cache.clear();
+        *self
+            .speed_dial_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = SpeedDialPoolCache::default();
         *self.auth.lock().unwrap_or_else(PoisonError::into_inner) = None;
         self.sessions
             .lock()
@@ -534,6 +556,228 @@ impl AndroidSdk {
                     "la operación requiere una sesión activa".into(),
                 )
             })
+    }
+
+    fn build_local_speed_dial_section(
+        &self,
+        auth: &Arc<AuthenticatedClient>,
+        account_id: &str,
+        seed: u64,
+        force_refresh: bool,
+    ) -> Option<crate::HomeFeedSection> {
+        let now = std::time::Instant::now();
+        let (
+            sources_fresh,
+            mut history_tracks,
+            mut history_events,
+            mut collections,
+            mut related_tracks,
+            previous_ids,
+        ) = {
+            let mut cache = self
+                .speed_dial_cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if cache.account_id.as_deref() != Some(account_id) {
+                *cache = SpeedDialPoolCache {
+                    account_id: Some(account_id.to_owned()),
+                    ..Default::default()
+                };
+            }
+            let fresh = cache.sources_expires_at.is_some_and(|exp| now < exp);
+            (
+                fresh,
+                cache.history_tracks.clone(),
+                cache.history_events.clone(),
+                cache.collections.clone(),
+                cache.related_tracks.clone(),
+                cache.previous_ids.clone(),
+            )
+        };
+
+        if !sources_fresh {
+            let public_client = Arc::clone(&self.client);
+            let auth_client = Arc::clone(auth);
+            let fetched = self.runtime.block_on(async move {
+                let (hist_res, pl_res) = tokio::join!(
+                    tokio::time::timeout(Duration::from_secs(4), auth_client.history_page(None)),
+                    tokio::time::timeout(Duration::from_secs(4), auth_client.saved_playlists()),
+                );
+
+                let mut seen_tracks = std::collections::HashSet::new();
+                let mut tracks = Vec::new();
+                let mut events = Vec::new();
+                if let Ok(Ok(page)) = hist_res {
+                    for entry in page.entries {
+                        let played_at_unix = entry
+                            .played_at
+                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0);
+                        events.push(crate::ListeningEvent {
+                            video_id: entry.track.video_id.clone(),
+                            title: Some(entry.track.title.clone()),
+                            artists: entry.track.artists.clone(),
+                            listened_seconds: 0,
+                            played_at_unix,
+                        });
+                        if seen_tracks.insert(entry.track.video_id.clone()) {
+                            tracks.push(entry.track);
+                        }
+                    }
+                }
+
+                let mut cols = Vec::new();
+                if let Ok(Ok(playlists)) = pl_res {
+                    for summary in playlists.into_iter().take(12) {
+                        if summary.browse_id.trim().is_empty() || summary.title.trim().is_empty() {
+                            continue;
+                        }
+                        cols.push(crate::CatalogRow {
+                            hit: crate::SuggestionHit::Playlist(crate::PlaylistResult {
+                                playlist_id: summary.browse_id,
+                                title: summary.title,
+                                author: None,
+                                thumbnails: Vec::new(),
+                            }),
+                            subtitle: None,
+                            credits_browse_id: None,
+                        });
+                    }
+                }
+
+                let mut seen_artists = std::collections::HashSet::new();
+                let mut seeds = Vec::new();
+                for track in &tracks {
+                    if seeds.len() >= 2 {
+                        break;
+                    }
+                    let artist_key = track
+                        .artists
+                        .first()
+                        .map(|a| a.trim().to_lowercase())
+                        .unwrap_or_default();
+                    if artist_key.is_empty() || seen_artists.insert(artist_key) {
+                        seeds.push(track.video_id.clone());
+                    }
+                }
+
+                let mut related = Vec::new();
+                let mut seen_related = seen_tracks;
+                match (seeds.first(), seeds.get(1)) {
+                    (Some(s1), Some(s2)) => {
+                        let (r1, r2) = tokio::join!(
+                            tokio::time::timeout(Duration::from_secs(3), public_client.radio(s1)),
+                            tokio::time::timeout(Duration::from_secs(3), public_client.radio(s2)),
+                        );
+                        for res in [r1, r2] {
+                            if let Ok(Ok(page)) = res {
+                                for track in page.tracks {
+                                    if !track.video_id.is_empty()
+                                        && seen_related.insert(track.video_id.clone())
+                                    {
+                                        related.push(track);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    (Some(s1), None) => {
+                        if let Ok(Ok(page)) =
+                            tokio::time::timeout(Duration::from_secs(3), public_client.radio(s1))
+                                .await
+                        {
+                            for track in page.tracks {
+                                if !track.video_id.is_empty()
+                                    && seen_related.insert(track.video_id.clone())
+                                {
+                                    related.push(track);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+
+                (tracks, events, cols, related)
+            });
+
+            if !fetched.0.is_empty() {
+                history_tracks = fetched.0;
+                history_events = fetched.1;
+            }
+            if !fetched.2.is_empty() {
+                collections = fetched.2;
+            }
+            if !fetched.3.is_empty() {
+                related_tracks = fetched.3;
+            }
+
+            let mut cache = self
+                .speed_dial_cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if cache.account_id.as_deref() == Some(account_id) {
+                cache.history_tracks = history_tracks.clone();
+                cache.history_events = history_events.clone();
+                cache.collections = collections.clone();
+                cache.related_tracks = related_tracks.clone();
+                let ttl = if history_tracks.is_empty() {
+                    Duration::from_secs(120)
+                } else {
+                    Duration::from_secs(15 * 60)
+                };
+                cache.sources_expires_at = Some(std::time::Instant::now() + ttl);
+            }
+        }
+
+        if history_tracks.is_empty() && history_events.is_empty() {
+            return None;
+        }
+
+        let effective_seed = {
+            let mut cache = self
+                .speed_dial_cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if cache.account_id.as_deref() != Some(account_id) {
+                return None;
+            }
+            if force_refresh || seed > 0 {
+                cache.refresh_seq = cache.refresh_seq.wrapping_add(1).max(1);
+                if seed > 0 {
+                    seed
+                } else {
+                    cache.refresh_seq
+                }
+            } else {
+                cache.refresh_seq
+            }
+        };
+
+        let section = crate::home_feed::generators::build_speed_dial_pool(
+            &history_tracks,
+            &history_events,
+            &collections,
+            &related_tracks,
+            &previous_ids,
+            effective_seed,
+            &crate::home_feed::generators::SpeedDialPoolConfig::default(),
+        )?;
+
+        let new_ids: Vec<String> = section
+            .items
+            .iter()
+            .map(|item| item.row.hit.dedup_key().1.to_owned())
+            .collect();
+        let mut cache = self
+            .speed_dial_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if cache.account_id.as_deref() == Some(account_id) {
+            cache.previous_ids = new_ids;
+        }
+        Some(section)
     }
 }
 
@@ -2752,11 +2996,28 @@ pub unsafe extern "system" fn Java_com_paintcore_NativeBridge_nativeAuthenticate
             seed: seed as u64,
             ..Default::default()
         };
-        let key = crate::HomeFeedCacheKey::new(account_id, params_str.as_deref());
+        let key = crate::HomeFeedCacheKey::new(account_id.as_str(), params_str.as_deref());
         let now = std::time::Instant::now();
         let compose = |base: &crate::HomeFeedPage| {
             let shown = sdk.home_cache.recently_shown_section_ids();
-            crate::home_feed::compose_home_feed(base, Vec::new(), &shown, &rotation)
+            let local_sections = if params_str.is_none()
+                && !base
+                    .sections
+                    .iter()
+                    .any(|s| s.kind == crate::HomeSectionKind::SpeedDial)
+            {
+                sdk.build_local_speed_dial_section(
+                    &auth,
+                    &account_id,
+                    rotation.seed,
+                    force_refresh != 0,
+                )
+                .into_iter()
+                .collect()
+            } else {
+                Vec::new()
+            };
+            crate::home_feed::compose_home_feed(base, local_sections, &shown, &rotation)
         };
 
         if force_refresh == 0

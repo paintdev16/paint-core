@@ -69,15 +69,39 @@ pub fn compose_home_feed(
     if config.mode == HomeCompositionMode::Original {
         let mut page = official.clone();
         page.composition_mode = HomeCompositionMode::Original;
+        if !page
+            .sections
+            .iter()
+            .any(|s| s.kind == HomeSectionKind::SpeedDial)
+            && let Some(speed_dial) = local_sections
+                .into_iter()
+                .find(|s| s.kind == HomeSectionKind::SpeedDial && !s.items.is_empty())
+        {
+            page.sections.insert(0, speed_dial);
+        }
         return page;
     }
 
     let mut pool = official.sections.clone();
     let existing_ids: HashSet<String> = pool.iter().map(|s| s.id.clone()).collect();
+    let has_official_speed_dial = pool
+        .iter()
+        .any(|s| s.kind == HomeSectionKind::SpeedDial);
+    let mut local_speed_dial: Option<HomeFeedSection> = None;
     for local in local_sections {
         if !existing_ids.contains(&local.id) && !local.items.is_empty() {
-            pool.push(local);
+            if !has_official_speed_dial
+                && local.kind == HomeSectionKind::SpeedDial
+                && local_speed_dial.is_none()
+            {
+                local_speed_dial = Some(local);
+            } else {
+                pool.push(local);
+            }
         }
+    }
+    if let Some(speed_dial) = local_speed_dial {
+        pool.insert(0, speed_dial);
     }
 
     // Initial Personalized load (seed == 0): preserve exact official hierarchy, item order,

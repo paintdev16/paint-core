@@ -1027,3 +1027,90 @@ fn build_speed_dial_pool_respects_empty_history_semi_persistence_and_artist_dive
         config.max_replace
     );
 }
+
+#[test]
+fn headerless_grid_or_three_row_carousel_classifies_as_speed_dial() {
+    let items: Vec<HomeFeedItem> = (0..9)
+        .map(|i| {
+            HomeFeedItem::from(&crate::CatalogRow {
+                hit: SuggestionHit::Track(track(&format!("h_{i}"), &format!("T{i}"), "A")),
+                subtitle: None,
+                credits_browse_id: None,
+            })
+        })
+        .collect();
+    assert_eq!(
+        classify_section(
+            None,
+            None,
+            true,
+            None,
+            HomeSectionPresentation::MultiRowHorizontalList,
+            Some(3),
+            &items,
+        ),
+        HomeSectionKind::SpeedDial
+    );
+    assert_eq!(
+        classify_section(
+            None,
+            None,
+            true,
+            None,
+            HomeSectionPresentation::Grid,
+            None,
+            &items,
+        ),
+        HomeSectionKind::SpeedDial
+    );
+}
+
+#[test]
+fn local_speed_dial_fallback_is_inserted_at_index_zero_in_original_and_initial_personalized() {
+    let official = HomeFeedPage {
+        chips: Vec::new(),
+        sections: vec![HomeFeedSection {
+            id: "ytm:videos".to_owned(),
+            title: Some("Videos".to_owned()),
+            subtitle: None,
+            thumbnail: None,
+            own: false,
+            kind: HomeSectionKind::RecommendedVideos,
+            presentation: HomeSectionPresentation::HorizontalCarousel,
+            items_per_column: None,
+            navigation: None,
+            provenance: HomeSectionProvenance::Official,
+            raw_renderer: None,
+            items: vec![HomeFeedItem::from(&crate::CatalogRow {
+                hit: SuggestionHit::Track(track("v1", "V1", "A")),
+                subtitle: None,
+                credits_browse_id: None,
+            })],
+        }],
+        continuation: None,
+        composition_mode: HomeCompositionMode::Original,
+        stale: false,
+    };
+    let history: Vec<Track> = (0..9)
+        .map(|i| track(&format!("h_{i}"), &format!("H{i}"), &format!("Art{i}")))
+        .collect();
+    let local_sd =
+        build_speed_dial_pool(&history, &[], &[], &[], &[], 0, &SpeedDialPoolConfig::default())
+            .unwrap();
+
+    for mode in [HomeCompositionMode::Original, HomeCompositionMode::Personalized] {
+        let out = compose_home_feed(
+            &official,
+            vec![local_sd.clone()],
+            &HashSet::new(),
+            &HomeRotationConfig {
+                mode,
+                seed: 0,
+                ..Default::default()
+            },
+        );
+        assert_eq!(out.sections.len(), 2);
+        assert_eq!(out.sections[0].kind, HomeSectionKind::SpeedDial);
+        assert_eq!(out.sections[1].id, "ytm:videos");
+    }
+}

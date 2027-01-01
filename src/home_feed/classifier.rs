@@ -120,6 +120,14 @@ pub fn classify_section(
         {
             return HomeSectionKind::SpeedDial;
         }
+        if (presentation == HomeSectionPresentation::Grid
+            || (presentation == HomeSectionPresentation::MultiRowHorizontalList
+                && items_per_column == Some(3)))
+            && title.is_none()
+            && total >= 6
+        {
+            return HomeSectionKind::SpeedDial;
+        }
         if artists * 2 > total {
             return HomeSectionKind::RecommendedArtists;
         }
