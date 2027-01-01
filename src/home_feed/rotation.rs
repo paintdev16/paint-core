@@ -54,9 +54,12 @@ impl Default for HomeRotationConfig {
 /// Composes a `HomeFeedPage` according to `config.mode`.
 ///
 /// - `Original`: preserves exact official sections and order untouched.
-/// - `Personalized`: merges official and local sections, rotates eligible sections
-///   deterministically using `config.seed`, favors time-of-day / high-affinity sections,
-///   and limits cross-section track repetition.
+/// - `Personalized`:
+///   - On initial load (`config.seed == 0`), preserves YouTube Music's official section
+///     and internal item ordering without `rotate_left`, random jitter, or destructive
+///     trimming, appending eligible non-duplicate local sections.
+///   - On explicit refreshes (`config.seed > 0`), applies deterministic rotation and
+///     cross-section deduplication while protecting key sections from item trimming.
 pub fn compose_home_feed(
     official: &HomeFeedPage,
     local_sections: Vec<HomeFeedSection>,
@@ -77,6 +80,19 @@ pub fn compose_home_feed(
         }
     }
 
+    // Initial Personalized load (seed == 0): preserve exact official hierarchy, item order,
+    // and full contents without rotate_left, jitter, or track trimming.
+    if config.seed == 0 {
+        pool.truncate(config.max_sections);
+        return HomeFeedPage {
+            chips: official.chips.clone(),
+            sections: pool,
+            continuation: official.continuation.clone(),
+            composition_mode: HomeCompositionMode::Personalized,
+            stale: official.stale,
+        };
+    }
+
     let time_bucket = config.hour_of_day.map(TimeOfDayBucket::from_hour);
     let mut rng = Xorshift64::new(config.seed);
 
@@ -91,8 +107,7 @@ pub fn compose_home_feed(
             } else {
                 10
             };
-            // Gently rotate items inside non-empty multi-item sections so refreshes feel alive
-            // while keeping high-ranking items near the front.
+            // Gently rotate items inside non-empty multi-item sections only on explicit refresh.
             if section.items.len() > 3 {
                 let shift = (rng.next_u64() as usize) % section.items.len().min(3);
                 if shift > 0 {
@@ -113,10 +128,14 @@ pub fn compose_home_feed(
         if result_sections.len() >= config.max_sections {
             break;
         }
+        let protected = is_protected_section(&section.kind);
         section.items.retain(|item| match &item.row.hit {
             SuggestionHit::Track(track) => {
                 let count = track_counts.entry(track.video_id.clone()).or_default();
-                if *count >= config.max_track_repeats {
+                if protected {
+                    *count += 1;
+                    true
+                } else if *count >= config.max_track_repeats {
                     false
                 } else {
                     *count += 1;
@@ -137,6 +156,17 @@ pub fn compose_home_feed(
         composition_mode: HomeCompositionMode::Personalized,
         stale: official.stale,
     }
+}
+
+fn is_protected_section(kind: &HomeSectionKind) -> bool {
+    matches!(
+        kind,
+        HomeSectionKind::QuickPicks
+            | HomeSectionKind::SpeedDial
+            | HomeSectionKind::ForgottenFavorites
+            | HomeSectionKind::MySupermix
+            | HomeSectionKind::MyMix(_)
+    )
 }
 
 fn section_priority(kind: &HomeSectionKind, time_bucket: Option<TimeOfDayBucket>) -> i64 {

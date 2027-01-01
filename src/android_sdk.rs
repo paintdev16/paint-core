@@ -2218,6 +2218,7 @@ pub unsafe extern "system" fn Java_com_paintcore_NativeBridge_nativeResetNetwork
 ) -> JString {
     let json = catch_json(|| {
         crate::network::reset_clients();
+        crate::native_source::reset_client_health();
         ok_json(json!({}))
     });
     unsafe { write_jstring(env, &json) }

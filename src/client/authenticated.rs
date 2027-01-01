@@ -348,13 +348,20 @@ impl AuthenticatedClient {
         Ok(home)
     }
 
-    /// Loads a single page of the rich authenticated Home Feed, optionally using
-    /// filter `params` or a `continuation` token for progressive loading.
+    /// Loads a page of the rich authenticated Home Feed, optionally using filter `params`
+    /// or a `continuation` token for progressive loading.
+    ///
+    /// When loading the initial page (`continuation == None`) and YouTube Music returns
+    /// only 1-3 sections with a continuation token available, performs at most one safe
+    /// continuation hop (deduplicating sections and ignoring hop errors) so the first
+    /// view of "Para ti" is not nearly empty.
     pub async fn home_feed_page(
         &self,
         params: Option<&str>,
         continuation: Option<&str>,
     ) -> Result<crate::HomeFeedPage, AuthenticatedError> {
+        const MIN_INITIAL_SECTIONS: usize = 4;
+        let is_initial = continuation.is_none_or(|t| t.trim().is_empty());
         let response = if let Some(token) = continuation.filter(|t| !t.trim().is_empty()) {
             self.continue_browse(token).await?
         } else {
@@ -364,7 +371,55 @@ impl AuthenticatedClient {
             }
             self.post("/youtubei/v1/browse", body).await?
         };
-        let (page, _) = crate::parser::parse_rich_home_page(response.to_string().as_bytes())?;
+        let (mut page, _) = crate::parser::parse_rich_home_page(response.to_string().as_bytes())?;
+
+        if is_initial
+            && page.sections.len() < MIN_INITIAL_SECTIONS
+            && let Some(token) = page.continuation.clone()
+        {
+            #[cfg(feature = "native-youtube")]
+            let next_res = tokio::time::timeout(
+                std::time::Duration::from_secs(4),
+                self.continue_browse(&token),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok);
+            #[cfg(not(feature = "native-youtube"))]
+            let next_res = self.continue_browse(&token).await.ok();
+
+            if let Some(next_value) = next_res
+                && let Ok((next_page, next_token)) =
+                    crate::parser::parse_rich_home_page(next_value.to_string().as_bytes())
+            {
+                let mut seen_ids: HashSet<String> =
+                    page.sections.iter().map(|s| s.id.clone()).collect();
+                let mut seen_sigs: HashSet<(Option<String>, Option<String>)> = page
+                    .sections
+                    .iter()
+                    .map(|s| {
+                        (
+                            s.title.clone(),
+                            s.items.first().map(|i| i.row.hit.dedup_key().1.to_owned()),
+                        )
+                    })
+                    .collect();
+                for section in next_page.sections {
+                    let sig = (
+                        section.title.clone(),
+                        section
+                            .items
+                            .first()
+                            .map(|i| i.row.hit.dedup_key().1.to_owned()),
+                    );
+                    if seen_ids.insert(section.id.clone()) && seen_sigs.insert(sig) {
+                        page.sections.push(section);
+                    }
+                }
+                page.continuation = next_token.filter(|next| next != &token);
+            }
+        }
+
         Ok(page)
     }
 

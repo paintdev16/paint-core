@@ -833,3 +833,125 @@ async fn sign_player_request_matches_origin_x_origin_and_sapisidhash() {
         .collect();
     assert_eq!(actual_hash, expected_hash);
 }
+
+#[tokio::test]
+async fn home_feed_page_chains_one_continuation_when_initial_page_is_sparse_and_falls_back_on_error()
+{
+    fn shelf(title: &str, video_id: &str) -> serde_json::Value {
+        json!({
+            "musicCarouselShelfRenderer": {
+                "header": {
+                    "musicCarouselShelfBasicHeaderRenderer": {
+                        "title": { "runs": [{ "text": title }] }
+                    }
+                },
+                "contents": [{
+                    "musicResponsiveListItemRenderer": {
+                        "overlay": {
+                            "musicItemThumbnailOverlayRenderer": {
+                                "content": {
+                                    "musicPlayButtonRenderer": {
+                                        "playNavigationEndpoint": {
+                                            "watchEndpoint": { "videoId": video_id }
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                        "flexColumns": [{
+                            "musicResponsiveListItemFlexColumnRenderer": {
+                                "text": { "runs": [{ "text": "Song" }] }
+                            }
+                        }]
+                    }
+                }]
+            }
+        })
+    }
+
+    let server = MockServer::start().await;
+    let (_sessions, client) = test_client(&server);
+    Mock::given(method("POST"))
+        .and(path("/youtubei/v1/browse"))
+        .and(body_partial_json(json!({"browseId": "FEmusic_home"})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "contents": {
+                "sectionListRenderer": {
+                    "contents": [
+                        shelf("Álbumes para ti", "aaaaaaaaaaa"),
+                        shelf("De la comunidad", "bbbbbbbbbbb")
+                    ],
+                    "continuations": [{
+                        "nextContinuationData": { "continuation": "hop-1" }
+                    }]
+                }
+            }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/youtubei/v1/browse"))
+        .and(body_partial_json(json!({"continuation": "hop-1"})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "continuationContents": {
+                "sectionListContinuation": {
+                    "contents": [
+                        shelf("De la comunidad", "bbbbbbbbbbb"),
+                        shelf("Favoritos olvidados", "ccccccccccc")
+                    ],
+                    "continuations": [{
+                        "nextContinuationData": { "continuation": "hop-2" }
+                    }]
+                }
+            }
+        })))
+        .with_priority(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let page = client.home_feed_page(None, None).await.unwrap();
+    let titles: Vec<_> = page
+        .sections
+        .iter()
+        .filter_map(|s| s.title.as_deref())
+        .collect();
+    assert_eq!(
+        titles,
+        ["Álbumes para ti", "De la comunidad", "Favoritos olvidados"]
+    );
+    assert_eq!(page.continuation.as_deref(), Some("hop-2"));
+
+    // Verify graceful fallback if the optional continuation fails.
+    let err_server = MockServer::start().await;
+    let (_sessions2, err_client) = test_client(&err_server);
+    Mock::given(method("POST"))
+        .and(path("/youtubei/v1/browse"))
+        .and(body_partial_json(json!({"browseId": "FEmusic_home"})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "contents": {
+                "sectionListRenderer": {
+                    "contents": [shelf("Álbumes para ti", "aaaaaaaaaaa")],
+                    "continuations": [{
+                        "nextContinuationData": { "continuation": "hop-err" }
+                    }]
+                }
+            }
+        })))
+        .expect(1)
+        .mount(&err_server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/youtubei/v1/browse"))
+        .and(body_partial_json(json!({"continuation": "hop-err"})))
+        .respond_with(ResponseTemplate::new(500))
+        .with_priority(1)
+        .expect(1)
+        .mount(&err_server)
+        .await;
+
+    let fallback = err_client.home_feed_page(None, None).await.unwrap();
+    assert_eq!(fallback.sections.len(), 1);
+    assert_eq!(fallback.continuation.as_deref(), Some("hop-err"));
+}

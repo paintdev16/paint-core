@@ -141,6 +141,8 @@ fn parse_navigation(header: &Value, shelf: &Value) -> Option<HomeSectionNavigati
     let more_button = &header["moreContentButton"]["buttonRenderer"];
     let browse_endpoint = if more_button["navigationEndpoint"]["browseEndpoint"].is_object() {
         &more_button["navigationEndpoint"]["browseEndpoint"]
+    } else if more_button["command"]["browseEndpoint"].is_object() {
+        &more_button["command"]["browseEndpoint"]
     } else if header["title"]["runs"][0]["navigationEndpoint"]["browseEndpoint"].is_object() {
         &header["title"]["runs"][0]["navigationEndpoint"]["browseEndpoint"]
     } else if header["thumbnail"]["musicThumbnailRenderer"]["onTap"]["browseEndpoint"].is_object() {
@@ -274,7 +276,8 @@ fn parse_rich_section(item: &Value, index: usize) -> Option<HomeFeedSection> {
     };
     let thumbnail_node = &header["thumbnail"]["musicThumbnailRenderer"];
     let title = section_title(shelf);
-    let subtitle = super::joined_text(&header["strapline"]);
+    let subtitle = super::joined_text(&header["strapline"])
+        .or_else(|| super::joined_text(&shelf["subtitle"]));
     let thumbnail = super::parse_thumbnails(&header["thumbnail"])
         .into_iter()
         .next();

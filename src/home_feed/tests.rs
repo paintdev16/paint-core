@@ -488,3 +488,264 @@ fn cache_isolates_accounts_and_filters_rejects_stale_responses_and_retains_on_er
     assert!(cache.get_stale(&acct1_relax).is_none());
     assert!(cache.get(&acct2_all, t0).is_some());
 }
+
+#[test]
+fn own_track_section_without_history_signal_is_not_listen_again() {
+    let items = vec![
+        HomeFeedItem::from(&crate::CatalogRow {
+            hit: SuggestionHit::Track(track("t1", "Song 1", "Artist 1")),
+            subtitle: None,
+            credits_browse_id: None,
+        }),
+        HomeFeedItem::from(&crate::CatalogRow {
+            hit: SuggestionHit::Track(track("t2", "Song 2", "Artist 2")),
+            subtitle: None,
+            credits_browse_id: None,
+        }),
+    ];
+    let kind = classify_section(
+        Some("Para ti"),
+        None,
+        true,
+        None,
+        HomeSectionPresentation::HorizontalCarousel,
+        None,
+        &items,
+    );
+    assert_ne!(kind, HomeSectionKind::ListenAgain);
+    assert_eq!(kind, HomeSectionKind::Generic);
+
+    // Explicit history browse_id still classifies as ListenAgain.
+    let history_nav = HomeSectionNavigation {
+        browse_id: Some("FEmusic_history".to_owned()),
+        ..Default::default()
+    };
+    assert_eq!(
+        classify_section(
+            Some("Cualquier título"),
+            None,
+            true,
+            Some(&history_nav),
+            HomeSectionPresentation::HorizontalCarousel,
+            None,
+            &items,
+        ),
+        HomeSectionKind::ListenAgain
+    );
+}
+
+#[test]
+fn classifies_mixed_multirow_section_as_speed_dial() {
+    let items = vec![
+        HomeFeedItem::from(&crate::CatalogRow {
+            hit: SuggestionHit::Track(track("t1", "Song 1", "Artist 1")),
+            subtitle: None,
+            credits_browse_id: None,
+        }),
+        HomeFeedItem::from(&crate::CatalogRow {
+            hit: SuggestionHit::Album {
+                browse_id: "MPREb_album1".to_owned(),
+                title: "Album 1".to_owned(),
+                thumbnails: Vec::new(),
+            },
+            subtitle: None,
+            credits_browse_id: None,
+        }),
+        HomeFeedItem::from(&crate::CatalogRow {
+            hit: SuggestionHit::Artist {
+                browse_id: "UCartist1".to_owned(),
+                title: "Artist 1".to_owned(),
+                thumbnails: Vec::new(),
+            },
+            subtitle: None,
+            credits_browse_id: None,
+        }),
+        HomeFeedItem::from(&crate::CatalogRow {
+            hit: SuggestionHit::Playlist(crate::PlaylistResult {
+                playlist_id: "RDCLAK5uy_example".to_owned(),
+                title: "Playlist 1".to_owned(),
+                author: None,
+                thumbnails: Vec::new(),
+            }),
+            subtitle: None,
+            credits_browse_id: None,
+        }),
+    ];
+    let kind = classify_section(
+        None,
+        None,
+        true,
+        None,
+        HomeSectionPresentation::MultiRowHorizontalList,
+        Some(3),
+        &items,
+    );
+    assert_eq!(kind, HomeSectionKind::SpeedDial);
+}
+
+#[test]
+fn personalized_seed_zero_preserves_order_and_items_without_rotate_left() {
+    let qp_items: Vec<HomeFeedItem> = ["t1", "t2", "t3", "t4", "t5"]
+        .into_iter()
+        .map(|id| {
+            HomeFeedItem::from(&crate::CatalogRow {
+                hit: SuggestionHit::Track(track(id, id, "Artist")),
+                subtitle: None,
+                credits_browse_id: None,
+            })
+        })
+        .collect();
+    let official = HomeFeedPage {
+        chips: Vec::new(),
+        sections: vec![
+            HomeFeedSection {
+                id: "ytm:albums".to_owned(),
+                title: Some("Albums".to_owned()),
+                subtitle: None,
+                thumbnail: None,
+                own: false,
+                kind: HomeSectionKind::RecommendedAlbums,
+                presentation: HomeSectionPresentation::HorizontalCarousel,
+                items_per_column: None,
+                navigation: None,
+                provenance: HomeSectionProvenance::Official,
+                raw_renderer: None,
+                items: qp_items.clone(),
+            },
+            HomeFeedSection {
+                id: "ytm:quick_picks".to_owned(),
+                title: Some("Quick Picks".to_owned()),
+                subtitle: None,
+                thumbnail: None,
+                own: true,
+                kind: HomeSectionKind::QuickPicks,
+                presentation: HomeSectionPresentation::MultiRowHorizontalList,
+                items_per_column: Some(4),
+                navigation: None,
+                provenance: HomeSectionProvenance::Official,
+                raw_renderer: None,
+                items: qp_items.clone(),
+            },
+            HomeFeedSection {
+                id: "ytm:mix1".to_owned(),
+                title: Some("My Mix 1".to_owned()),
+                subtitle: None,
+                thumbnail: None,
+                own: true,
+                kind: HomeSectionKind::MyMix(1),
+                presentation: HomeSectionPresentation::HorizontalCarousel,
+                items_per_column: None,
+                navigation: None,
+                provenance: HomeSectionProvenance::Official,
+                raw_renderer: None,
+                items: qp_items.clone(),
+            },
+            HomeFeedSection {
+                id: "ytm:forgotten".to_owned(),
+                title: Some("Forgotten Favorites".to_owned()),
+                subtitle: None,
+                thumbnail: None,
+                own: true,
+                kind: HomeSectionKind::ForgottenFavorites,
+                presentation: HomeSectionPresentation::MultiRowHorizontalList,
+                items_per_column: Some(4),
+                navigation: None,
+                provenance: HomeSectionProvenance::Official,
+                raw_renderer: None,
+                items: qp_items.clone(),
+            },
+        ],
+        continuation: Some("tok-1".to_owned()),
+        composition_mode: HomeCompositionMode::Original,
+        stale: false,
+    };
+
+    let item_ids = |section: &HomeFeedSection| -> Vec<String> {
+        section
+            .items
+            .iter()
+            .filter_map(|item| match &item.row.hit {
+                SuggestionHit::Track(t) => Some(t.video_id.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+
+    // Original keeps exact order and every item.
+    let original = compose_home_feed(
+        &official,
+        Vec::new(),
+        &HashSet::new(),
+        &HomeRotationConfig {
+            mode: HomeCompositionMode::Original,
+            seed: 42,
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        original.sections.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+        ["ytm:albums", "ytm:quick_picks", "ytm:mix1", "ytm:forgotten"]
+    );
+    for section in &original.sections {
+        assert_eq!(item_ids(section), ["t1", "t2", "t3", "t4", "t5"]);
+    }
+
+    // Personalized with seed == 0 preserves official order, item order, and full contents.
+    let initial_personalized = compose_home_feed(
+        &official,
+        Vec::new(),
+        &HashSet::new(),
+        &HomeRotationConfig {
+            mode: HomeCompositionMode::Personalized,
+            seed: 0,
+            max_track_repeats: 1,
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        initial_personalized.composition_mode,
+        HomeCompositionMode::Personalized
+    );
+    assert_eq!(
+        initial_personalized
+            .sections
+            .iter()
+            .map(|s| s.id.as_str())
+            .collect::<Vec<_>>(),
+        ["ytm:albums", "ytm:quick_picks", "ytm:mix1", "ytm:forgotten"]
+    );
+    for section in &initial_personalized.sections {
+        assert_eq!(item_ids(section), ["t1", "t2", "t3", "t4", "t5"]);
+    }
+
+    // Personalized with seed > 0 applies rotation while protecting key sections from trimming.
+    let refreshed = compose_home_feed(
+        &official,
+        Vec::new(),
+        &HashSet::new(),
+        &HomeRotationConfig {
+            mode: HomeCompositionMode::Personalized,
+            seed: 12345,
+            max_track_repeats: 1,
+            ..Default::default()
+        },
+    );
+    let qp = refreshed
+        .sections
+        .iter()
+        .find(|s| s.id == "ytm:quick_picks")
+        .unwrap();
+    let mix = refreshed.sections.iter().find(|s| s.id == "ytm:mix1").unwrap();
+    let ff = refreshed
+        .sections
+        .iter()
+        .find(|s| s.id == "ytm:forgotten")
+        .unwrap();
+    assert_eq!(qp.items.len(), 5);
+    assert_eq!(mix.items.len(), 5);
+    assert_eq!(ff.items.len(), 5);
+    assert_ne!(
+        refreshed.sections.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+        ["ytm:albums", "ytm:quick_picks", "ytm:mix1", "ytm:forgotten"]
+    );
+}

@@ -93,6 +93,20 @@ fn is_tv_resting() -> bool {
     false
 }
 
+fn is_transient_network_error(error: &NativeSourceError) -> bool {
+    matches!(
+        error,
+        NativeSourceError::Timeout(_) | NativeSourceError::Transport { .. }
+    )
+}
+
+pub(crate) fn reset_client_health() {
+    REFUSALS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    let mut health = TV_HEALTH.lock().unwrap_or_else(|e| e.into_inner());
+    health.consecutive_failures = 0;
+    health.resting_until = None;
+}
+
 fn note_tv_outcome(ok: bool) {
     let mut health = TV_HEALTH.lock().unwrap_or_else(|e| e.into_inner());
     if ok {
@@ -1151,8 +1165,10 @@ async fn resolve_format_with_limit(
                     ));
                     ios_format
                 }
-                Err(_) => {
-                    note_client_refusal(video_id, ClientKind::IosProducer);
+                Err(fallback_err) => {
+                    if !is_transient_network_error(&fallback_err) {
+                        note_client_refusal(video_id, ClientKind::IosProducer);
+                    }
                     return Err(err);
                 }
             }
@@ -1173,7 +1189,9 @@ async fn resolve_format_with_limit(
                     max_length,
                 )
                 .await;
-                if res.is_err() {
+                if let Err(ref web_err) = res
+                    && !is_transient_network_error(web_err)
+                {
                     note_client_refusal(video_id, ClientKind::WebMusic);
                 }
                 res
@@ -1202,10 +1220,11 @@ async fn resolve_format_with_limit(
                     .await;
                     match &res {
                         Ok(_) => note_tv_outcome(true),
-                        Err(_) => {
+                        Err(tv_err) if !is_transient_network_error(tv_err) => {
                             note_client_refusal(video_id, ClientKind::TvHtml5);
                             note_tv_outcome(false);
                         }
+                        Err(_) => {}
                     }
                     res
                 }

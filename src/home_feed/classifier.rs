@@ -3,12 +3,12 @@
 use super::{HomeFeedItem, HomeSectionKind, HomeSectionNavigation, HomeSectionPresentation};
 use crate::SuggestionHit;
 
-/// Classifies a Home Feed section prioritizing structured metadata (IDs, ownership,
-/// presentation, item kinds) before falling back to multilingual title cues.
+/// Classifies a Home Feed section prioritizing structured metadata (IDs, presentation,
+/// item kinds) before falling back to multilingual title cues.
 pub fn classify_section(
     title: Option<&str>,
     subtitle: Option<&str>,
-    own: bool,
+    _own: bool,
     navigation: Option<&HomeSectionNavigation>,
     presentation: HomeSectionPresentation,
     items_per_column: Option<usize>,
@@ -56,6 +56,7 @@ pub fn classify_section(
     if !items.is_empty() {
         let total = items.len();
         let mut tracks = 0usize;
+        let mut videos = 0usize;
         let mut albums = 0usize;
         let mut artists = 0usize;
         let mut playlists = 0usize;
@@ -65,7 +66,17 @@ pub fn classify_section(
 
         for item in items {
             match &item.row.hit {
-                SuggestionHit::Track(_) => tracks += 1,
+                SuggestionHit::Track(track) => {
+                    tracks += 1;
+                    if track
+                        .suggestion_details
+                        .as_ref()
+                        .and_then(|d| d.kind)
+                        == Some(crate::SuggestedTrackKind::Video)
+                    {
+                        videos += 1;
+                    }
+                }
                 SuggestionHit::Album { .. } => albums += 1,
                 SuggestionHit::Artist { .. } => artists += 1,
                 SuggestionHit::Playlist(pl) => {
@@ -96,18 +107,28 @@ pub fn classify_section(
         if podcasts * 2 >= total {
             return HomeSectionKind::RecommendedPodcasts;
         }
+        if videos > 0 && videos * 2 >= total {
+            return HomeSectionKind::RecommendedVideos;
+        }
+        let distinct_categories = usize::from(tracks > 0)
+            + usize::from(albums > 0)
+            + usize::from(artists > 0)
+            + usize::from(playlists > 0);
+        if presentation == HomeSectionPresentation::MultiRowHorizontalList
+            && distinct_categories >= 2
+            && (items_per_column.unwrap_or(0) >= 2 || total >= 3)
+        {
+            return HomeSectionKind::SpeedDial;
+        }
         if artists * 2 > total {
             return HomeSectionKind::RecommendedArtists;
         }
         if albums * 2 > total {
             return HomeSectionKind::RecommendedAlbums;
         }
-        if own && tracks * 2 >= total {
-            return HomeSectionKind::ListenAgain;
-        }
         if presentation == HomeSectionPresentation::MultiRowHorizontalList
             && items_per_column.unwrap_or(0) >= 3
-            && tracks * 2 >= total
+            && tracks * 2 > total
         {
             return HomeSectionKind::QuickPicks;
         }
@@ -226,7 +247,12 @@ fn classify_by_title(title: &str, subtitle: &str) -> Option<HomeSectionKind> {
         return Some(HomeSectionKind::MySupermix);
     }
     for n in 1..=7u8 {
-        if title == format!("my mix {n}") || title == format!("mi mix {n}") {
+        if title == format!("my mix {n}")
+            || title == format!("mi mix {n}")
+            || title == format!("meu mix {n}")
+            || title == format!("mon mix {n}")
+            || title == format!("mein mix {n}")
+        {
             return Some(HomeSectionKind::MyMix(n));
         }
     }
@@ -288,6 +314,8 @@ fn classify_by_title(title: &str, subtitle: &str) -> Option<HomeSectionKind> {
             "novos lancamentos",
             "nouveautes",
             "neuerscheinungen",
+            "new albums and singles",
+            "nuevos albumes y sencillos",
         ],
     ) {
         return Some(HomeSectionKind::NewReleases);
@@ -358,6 +386,9 @@ fn classify_by_title(title: &str, subtitle: &str) -> Option<HomeSectionKind> {
             "from the community",
             "selecciones de la comunidad",
             "de la comunidad",
+            "da comunidade",
+            "de la communaute",
+            "aus der community",
         ],
     ) {
         return Some(HomeSectionKind::CommunityPicks);
