@@ -63,6 +63,7 @@ pub mod session;
 #[cfg(all(test, feature = "local-playback"))]
 mod session_tests;
 pub mod sponsorblock;
+mod thumbnails;
 #[cfg(feature = "native-youtube")]
 mod tv_stream;
 pub mod user_sources;
@@ -116,6 +117,10 @@ pub use playlist_import::{
 pub use podcast_progress::{PodcastEpisodeProgress, PodcastProgressStore};
 pub use podcast_rss::{PodcastRssEpisode, PodcastRssFeed};
 pub use radio_tuning::{RadioDiscovery, RadioMood, RadioSelection, RadioTuning, RadioVariety};
+pub use thumbnails::{
+    SquareCrop, cover_candidate_urls, pick_thumbnail, square_crop_px, upgrade_thumbnail_url,
+    ytimg_max_url,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Track {
