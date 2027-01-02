@@ -699,6 +699,26 @@ fn romanize_cyrillic(input: &str) -> String {
 }
 
 impl Client {
+    fn apply_web_remix_headers(
+        &self,
+        mut request: reqwest::RequestBuilder,
+    ) -> reqwest::RequestBuilder {
+        request = request
+            .header(reqwest::header::ORIGIN, super::MUSIC_ORIGIN)
+            .header(reqwest::header::REFERER, super::MUSIC_ORIGIN)
+            .header("X-YouTube-Client-Name", super::MUSIC_CLIENT_ID)
+            .header("X-YouTube-Client-Version", &self.context.client_version);
+        if let Some(visitor) = self
+            .context
+            .visitor_data
+            .as_deref()
+            .filter(|v| !v.is_empty())
+        {
+            request = request.header("X-Goog-Visitor-Id", visitor);
+        }
+        request
+    }
+
     /// Fetches lyrics directly from YouTube Music's InnerTube `next` → `browse` endpoints.
     pub async fn youtube_music_lyrics(
         &self,
@@ -707,7 +727,9 @@ impl Client {
         if !crate::is_youtube_video_id(video_id) {
             return Ok(None);
         }
-        let next_url = format!("{}/youtubei/v1/next?prettyPrint=false", self.base_url);
+        let mut next_url = self.base_url.clone();
+        next_url.set_path("/youtubei/v1/next");
+        next_url.set_query(Some("prettyPrint=false"));
         let next_body = serde_json::json!({
             "videoId": video_id,
             "context": { "client": {
@@ -718,9 +740,7 @@ impl Client {
             }}
         });
         let next_resp = self
-            .http
-            .post(&next_url)
-            .header(reqwest::header::ORIGIN, super::MUSIC_ORIGIN)
+            .apply_web_remix_headers(self.http.post(next_url))
             .json(&next_body)
             .timeout(Duration::from_secs(10))
             .send()
@@ -737,7 +757,9 @@ impl Client {
         if let Some(timed) = self.fetch_android_music_timed_lyrics(&browse_id).await {
             return Ok(Some(timed));
         }
-        let browse_url = format!("{}/youtubei/v1/browse?prettyPrint=false", self.base_url);
+        let mut browse_url = self.base_url.clone();
+        browse_url.set_path("/youtubei/v1/browse");
+        browse_url.set_query(Some("prettyPrint=false"));
         let browse_body = serde_json::json!({
             "browseId": browse_id,
             "context": { "client": {
@@ -748,9 +770,7 @@ impl Client {
             }}
         });
         let browse_resp = self
-            .http
-            .post(&browse_url)
-            .header(reqwest::header::ORIGIN, super::MUSIC_ORIGIN)
+            .apply_web_remix_headers(self.http.post(browse_url))
             .json(&browse_body)
             .timeout(Duration::from_secs(10))
             .send()
@@ -778,14 +798,16 @@ impl Client {
     async fn fetch_android_music_timed_lyrics(&self, browse_id: &str) -> Option<SongLyrics> {
         const VERSION: &str = "9.50.51";
         const FIELDS: &str = "contents/elementRenderer/newElement/type/componentType/model/timedLyricsModel/lyricsData/timedLyricsData(lyricLine,cueRange)";
-        let url = format!("{}/youtubei/v1/browse", self.base_url);
+        let mut url = self.base_url.clone();
+        url.set_path("/youtubei/v1/browse");
+        url.set_query(None);
         let body = serde_json::json!({
             "context": {"client": {"clientName": "ANDROID_MUSIC", "clientVersion": VERSION, "hl": "en", "gl": "US"}},
             "browseId": browse_id,
         });
-        let resp = self
+        let resp = match self
             .http
-            .post(&url)
+            .post(url)
             .query(&[("prettyPrint", "false"), ("fields", FIELDS)])
             .header(
                 reqwest::header::USER_AGENT,
@@ -797,11 +819,31 @@ impl Client {
             .json(&body)
             .send()
             .await
-            .ok()?;
+        {
+            Ok(resp) => resp,
+            Err(err) => {
+                crate::android_diag(&format!(
+                    "yt_music timed lyrics transport error timeout={} connect={}",
+                    err.is_timeout(),
+                    err.is_connect()
+                ));
+                return None;
+            }
+        };
         if !resp.status().is_success() {
+            crate::android_diag(&format!(
+                "yt_music timed lyrics HTTP {}",
+                resp.status().as_u16()
+            ));
             return None;
         }
-        let json: serde_json::Value = resp.json().await.ok()?;
+        let json: serde_json::Value = match resp.json().await {
+            Ok(json) => json,
+            Err(_) => {
+                crate::android_diag("yt_music timed lyrics invalid JSON");
+                return None;
+            }
+        };
         parse_android_music_timed_lyrics(&json)
     }
 
@@ -1132,26 +1174,42 @@ fn find_lyrics_browse_id(value: &serde_json::Value) -> Option<String> {
     let tabs = value.pointer(
         "/contents/singleColumnMusicWatchNextResultsRenderer/tabbedRenderer/watchNextTabbedResultsRenderer/tabs",
     )?.as_array()?;
+    let mut fallback_by_title = None;
     for tab in tabs {
         let Some(renderer) = tab.get("tabRenderer") else {
             continue;
         };
-        let browse_id = renderer
+        if renderer.get("unselectable").and_then(|v| v.as_bool()) == Some(true) {
+            continue;
+        }
+        let Some(id) = renderer
             .pointer("/endpoint/browseEndpoint/browseId")
-            .and_then(|v| v.as_str());
-        if let Some(id) = browse_id
-            && (id.starts_with("MPLYt_")
-                || renderer
-                    .get("title")
-                    .and_then(|v| v.as_str())
-                    .is_some_and(|t| {
-                        t.eq_ignore_ascii_case("lyrics") || t.eq_ignore_ascii_case("letras")
-                    }))
-        {
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+        else {
+            continue;
+        };
+        if id.starts_with("MPLYt_") {
             return Some(id.to_owned());
         }
+        if fallback_by_title.is_none()
+            && renderer
+                .get("title")
+                .and_then(|v| v.as_str())
+                .is_some_and(is_lyrics_tab_title)
+        {
+            fallback_by_title = Some(id.to_owned());
+        }
     }
-    None
+    fallback_by_title
+}
+
+fn is_lyrics_tab_title(title: &str) -> bool {
+    let lower = title.trim().to_lowercase();
+    matches!(
+        lower.as_str(),
+        "lyrics" | "letras" | "letra" | "paroles" | "songtext" | "testo" | "текст"
+    )
 }
 
 fn parse_android_music_timed_lyrics(value: &serde_json::Value) -> Option<SongLyrics> {
@@ -1180,7 +1238,7 @@ fn parse_android_music_timed_lyrics(value: &serde_json::Value) -> Option<SongLyr
             });
         }
     }
-    if lines.is_empty() {
+    if plain.is_empty() {
         return None;
     }
     lines.sort_by_key(|l| l.start_ms);
@@ -1196,9 +1254,27 @@ fn parse_android_music_timed_lyrics(value: &serde_json::Value) -> Option<SongLyr
 }
 
 fn extract_yt_music_lyrics_text(value: &serde_json::Value) -> Option<String> {
-    let runs = value
-        .pointer("/contents/sectionListRenderer/contents/0/musicDescriptionShelfRenderer/description/runs")?
+    let contents = value
+        .pointer("/contents/sectionListRenderer/contents")?
         .as_array()?;
+    for item in contents {
+        if let Some(text) = description_shelf_text(&item["musicDescriptionShelfRenderer"]) {
+            return Some(text);
+        }
+        if let Some(inner) = item["itemSectionRenderer"]["contents"].as_array() {
+            for child in inner {
+                if let Some(text) = description_shelf_text(&child["musicDescriptionShelfRenderer"])
+                {
+                    return Some(text);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn description_shelf_text(shelf: &serde_json::Value) -> Option<String> {
+    let runs = shelf.pointer("/description/runs")?.as_array()?;
     let mut text = String::new();
     for run in runs {
         if let Some(part) = run.get("text").and_then(|v| v.as_str()) {
@@ -1703,6 +1779,177 @@ mod tests {
         assert_eq!(timed.lines.len(), 2);
         assert_eq!(timed.lines[0].start_ms, 1200);
         assert_eq!(timed.lines[1].text, "Dos");
+    }
+
+    #[test]
+    fn yt_music_lyrics_helpers_handle_non_zero_shelf_unselectable_tab_and_plain_timed_fallback() {
+        // Skips unselectable tab and recognizes localized title fallback.
+        let next_json = serde_json::json!({
+            "contents": {
+                "singleColumnMusicWatchNextResultsRenderer": {
+                    "tabbedRenderer": {
+                        "watchNextTabbedResultsRenderer": {
+                            "tabs": [
+                                {"tabRenderer": {"title": "Lyrics", "unselectable": true, "endpoint": {"browseEndpoint": {"browseId": "MPLYt_disabled"}}}},
+                                {"tabRenderer": {"title": "Paroles", "endpoint": {"browseEndpoint": {"browseId": "custom_lyrics_id"}}}}
+                            ]
+                        }
+                    }
+                }
+            }
+        });
+        assert_eq!(
+            find_lyrics_browse_id(&next_json).as_deref(),
+            Some("custom_lyrics_id")
+        );
+
+        // Finds musicDescriptionShelfRenderer at non-zero index.
+        let browse_idx1 = serde_json::json!({
+            "contents": {
+                "sectionListRenderer": {
+                    "contents": [
+                        {"musicMessageRenderer": {"text": {"runs": [{"text": "Notice"}]}}},
+                        {"musicDescriptionShelfRenderer": {"description": {"runs": [{"text": "Verse 1\n"}, {"text": "Verse 2"}]}}}
+                    ]
+                }
+            }
+        });
+        assert_eq!(
+            extract_yt_music_lyrics_text(&browse_idx1).as_deref(),
+            Some("Verse 1\nVerse 2")
+        );
+
+        // Finds musicDescriptionShelfRenderer nested inside itemSectionRenderer.
+        let browse_nested = serde_json::json!({
+            "contents": {
+                "sectionListRenderer": {
+                    "contents": [
+                        {"itemSectionRenderer": {"contents": [
+                            {"musicDescriptionShelfRenderer": {"description": {"runs": [{"text": "Nested line"}]}}}
+                        ]}}
+                    ]
+                }
+            }
+        });
+        assert_eq!(
+            extract_yt_music_lyrics_text(&browse_nested).as_deref(),
+            Some("Nested line")
+        );
+
+        // Preserves plain_text when timedLyricsData lacks startTimeMilliseconds.
+        let untimed_json = serde_json::json!({
+            "contents": {
+                "elementRenderer": {
+                    "newElement": {
+                        "type": {
+                            "componentType": {
+                                "model": {
+                                    "timedLyricsModel": {
+                                        "lyricsData": {
+                                            "timedLyricsData": [
+                                                {"lyricLine": "Primera linea"},
+                                                {"lyricLine": "Segunda linea"}
+                                            ]
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        let plain = parse_android_music_timed_lyrics(&untimed_json).expect("plain fallback");
+        assert_eq!(plain.source.as_deref(), Some("youtube_music"));
+        assert!(plain.lines.is_empty());
+        assert_eq!(
+            plain.plain_text.as_deref(),
+            Some("Primera linea\nSegunda linea")
+        );
+    }
+
+    #[tokio::test]
+    async fn youtube_music_lyrics_sends_web_remix_headers_on_next_and_browse() {
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/youtubei/v1/next"))
+            .and(header("origin", super::super::MUSIC_ORIGIN))
+            .and(header("referer", super::super::MUSIC_ORIGIN))
+            .and(header("x-youtube-client-name", super::super::MUSIC_CLIENT_ID))
+            .and(header("x-youtube-client-version", "1.test.version"))
+            .and(header("x-goog-visitor-id", "visitor-abc"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "contents": {
+                    "singleColumnMusicWatchNextResultsRenderer": {
+                        "tabbedRenderer": {
+                            "watchNextTabbedResultsRenderer": {
+                                "tabs": [{
+                                    "tabRenderer": {
+                                        "title": "Letras",
+                                        "endpoint": {"browseEndpoint": {"browseId": "MPLYt_hdrtest"}}
+                                    }
+                                }]
+                            }
+                        }
+                    }
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        // ANDROID_MUSIC timed lyrics returns 404 -> falls back to WEB_REMIX /browse.
+        Mock::given(method("POST"))
+            .and(path("/youtubei/v1/browse"))
+            .and(header("x-youtube-client-name", "21"))
+            .respond_with(ResponseTemplate::new(404))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/youtubei/v1/browse"))
+            .and(header("origin", super::super::MUSIC_ORIGIN))
+            .and(header("referer", super::super::MUSIC_ORIGIN))
+            .and(header("x-youtube-client-name", super::super::MUSIC_CLIENT_ID))
+            .and(header("x-youtube-client-version", "1.test.version"))
+            .and(header("x-goog-visitor-id", "visitor-abc"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "contents": {
+                    "sectionListRenderer": {
+                        "contents": [
+                            {"messageRenderer": {"text": {"runs": [{"text": "Skip"}]}}},
+                            {"musicDescriptionShelfRenderer": {"description": {"runs": [{"text": "Hola\nMundo"}]}}}
+                        ]
+                    }
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = Client::new(crate::ClientConfig {
+            base_url: server.uri(),
+            context: crate::ClientContext {
+                client_version: "1.test.version".to_owned(),
+                language: "es".to_owned(),
+                region: "PE".to_owned(),
+                visitor_data: Some("visitor-abc".to_owned()),
+            },
+            timeout: Duration::from_secs(5),
+        })
+        .unwrap();
+
+        let lyrics = client
+            .youtube_music_lyrics("Kr4EQDVETuA")
+            .await
+            .unwrap()
+            .expect("lyrics");
+        assert_eq!(lyrics.source.as_deref(), Some("youtube_music"));
+        assert_eq!(lyrics.plain_text.as_deref(), Some("Hola\nMundo"));
     }
 
     #[test]
