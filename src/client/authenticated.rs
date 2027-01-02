@@ -1233,8 +1233,16 @@ impl AuthenticatedClient {
             .header(AUTHORIZATION, self.authorization(&cookie)?)
             .header("X-Goog-AuthUser", self.session_index.clone());
         #[cfg(feature = "native-youtube")]
-        if let Some(visitor) = self.visitor_data() {
-            request = request.header("X-Goog-Visitor-Id", visitor);
+        if let Some(visitor) = self.visitor_data()
+            && let Ok(value) = HeaderValue::from_str(&visitor)
+        {
+            // Use HeaderMap::insert so we overwrite any X-Goog-Visitor-Id already added by
+            // Client::post, playlist_cover, or playback_history_report instead of duplicating it.
+            let mut built = request
+                .build()
+                .map_err(|_| AuthenticatedError::InvalidCredential)?;
+            built.headers_mut().insert("x-goog-visitor-id", value);
+            request = RequestBuilder::from_parts(self.client.http.clone(), built);
         }
         if include_page_id
             && let Some(page_id) = &self.page_id
