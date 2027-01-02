@@ -2884,3 +2884,145 @@ async fn recover_playback_re_resolves_fresh_stream_without_advancing_queue() {
     assert_eq!(actor.pending.entries().count(), 1);
     actor.reset();
 }
+
+#[test]
+fn output_watchdog_reopens_after_stall_and_resets_when_ticks_advance() {
+    let mut watchdog = OutputWatchdog::default();
+    let t0 = Instant::now();
+
+    assert_eq!(watchdog.observe(false, 10, t0), StallStatus::Ok);
+    assert_eq!(watchdog.observe(true, 10, t0), StallStatus::Ok);
+    assert_eq!(
+        watchdog.observe(true, 10, t0 + OUTPUT_STALL_TIMEOUT - Duration::from_millis(1)),
+        StallStatus::Ok
+    );
+    assert_eq!(
+        watchdog.observe(true, 10, t0 + OUTPUT_STALL_TIMEOUT),
+        StallStatus::Reopen
+    );
+
+    // Tick advancing clears attempts and stall timer.
+    assert_eq!(
+        watchdog.observe(true, 11, t0 + OUTPUT_STALL_TIMEOUT + Duration::from_millis(50)),
+        StallStatus::Ok
+    );
+
+    let mut now = t0 + Duration::from_secs(5);
+    for expected in [
+        StallStatus::Reopen,
+        StallStatus::Reopen,
+        StallStatus::Reopen,
+        StallStatus::Exhausted,
+    ] {
+        assert_eq!(watchdog.observe(true, 11, now), StallStatus::Ok);
+        now += OUTPUT_STALL_TIMEOUT;
+        assert_eq!(watchdog.observe(true, 11, now), expected);
+    }
+
+    watchdog.clear_attempts();
+    assert_eq!(watchdog.observe(true, 11, now), StallStatus::Ok);
+    assert_eq!(
+        watchdog.observe(true, 11, now + OUTPUT_STALL_TIMEOUT),
+        StallStatus::Reopen
+    );
+}
+
+#[test]
+fn callback_ticks_increment_while_playing_and_paused() {
+    let channels = std::num::NonZeroU16::new(2).unwrap();
+    let rate = std::num::NonZeroU32::new(8_000).unwrap();
+    let (mixer, mut samples) = rodio::mixer::mixer(channels, rate);
+    let queue = AacQueue::with_mixer_for_test(mixer, channels, rate);
+    assert!(!queue.has_device());
+    assert_eq!(queue.callback_ticks(), 0);
+
+    let _ = samples.by_ref().take(4).collect::<Vec<_>>();
+    let ticks_playing = queue.callback_ticks();
+    assert!(ticks_playing >= 2);
+
+    queue.set_paused(true);
+    let _ = samples.by_ref().take(4).collect::<Vec<_>>();
+    assert!(queue.callback_ticks() > ticks_playing);
+}
+
+#[tokio::test]
+async fn suspended_slot_keeps_paused_position_supports_seek_and_resumes_cleanly() {
+    let channels = std::num::NonZeroU16::new(2).unwrap();
+    let rate = std::num::NonZeroU32::new(8_000).unwrap();
+    let (mixer, _samples) = rodio::mixer::mixer(channels, rate);
+    let output = AacQueue::with_mixer_for_test(mixer, channels, rate);
+    let (_, actor_channels) = PlaybackService::channels();
+    let rx = actor_channels.snapshots.subscribe();
+    let loader_calls = Arc::new(AtomicU64::new(0));
+    let loader_called = Arc::new(tokio::sync::Notify::new());
+    let loader: Loader = {
+        let loader_calls = Arc::clone(&loader_calls);
+        let loader_called = Arc::clone(&loader_called);
+        Arc::new(move |id, _, _, _| {
+            assert_eq!(id, FIRST);
+            loader_calls.fetch_add(1, Ordering::Relaxed);
+            loader_called.notify_one();
+            Box::pin(std::future::pending())
+        })
+    };
+    let mut actor = Actor::new(output, loader, actor_channels);
+    let current = PlaybackEntry::new(1, FIRST);
+    let remote = RangeSource::with_duration(
+        reqwest::Client::new(),
+        reqwest::Url::parse("http://127.0.0.1:1/expired").unwrap(),
+        4096,
+        Some(Duration::from_secs(180)),
+    );
+    actor.running = true;
+    actor.paused = true;
+    actor.current = Some(Slot {
+        entry: current.clone(),
+        at: Duration::from_secs(42),
+        phase: Phase::Ready {
+            ticket: QueuedAac::dummy_for_test(),
+            audio: Audio::Remote(remote),
+            duration: Some(Duration::from_secs(180)),
+            loudness_lufs: LoudnessBits::default(),
+            codec: Some(AudioCodec::Aac),
+            bitrate_bps: Some(128_000),
+            announced: true,
+            _reader: None,
+        },
+        automatic: false,
+        revisiting: None,
+        authorized: None,
+    });
+
+    actor.suspend_current_slot();
+    actor.publish();
+    let snap = rx.borrow().clone();
+    assert_eq!(snap.state, PlaybackServiceState::Paused);
+    assert_eq!(snap.position, Duration::from_secs(42));
+    assert_eq!(snap.duration, Some(Duration::from_secs(180)));
+    assert_eq!(snap.active_codec, Some(AudioCodec::Aac));
+    assert!(matches!(
+        actor.current.as_ref().unwrap().phase,
+        Phase::Suspended { audio: None, .. }
+    ));
+
+    // Seeking while suspended updates the parked position without failing.
+    assert!(matches!(
+        actor.apply(Action::Seek(current.id, Duration::from_secs(200))),
+        Err(PlaybackServiceError::Position)
+    ));
+    actor
+        .apply(Action::Seek(current.id, Duration::from_secs(75)))
+        .unwrap();
+    actor.publish();
+    assert_eq!(rx.borrow().position, Duration::from_secs(75));
+
+    // Resuming reloads the track from the updated position.
+    actor.apply(Action::Resume).unwrap();
+    let resumed = actor.current.as_ref().unwrap();
+    assert_eq!(resumed.at, Duration::from_secs(75));
+    assert!(matches!(resumed.phase, Phase::Loading(_, _)));
+    assert!(!actor.paused);
+    timeout(DEADLINE, loader_called.notified()).await.unwrap();
+    assert_eq!(loader_calls.load(Ordering::Relaxed), 1);
+    actor.reset();
+}

@@ -566,6 +566,7 @@ pub struct AacQueue {
     input: Arc<SourcesQueueInput>,
     crossfade: Arc<Mutex<Option<ActiveCrossfade>>>,
     paused: Arc<AtomicBool>,
+    callback_ticks: Arc<AtomicU64>,
     volume: Arc<AtomicU32>,
     speed: Arc<AtomicU32>,
     preserve_pitch: Arc<AtomicBool>,
@@ -892,6 +893,7 @@ impl AacQueue {
         let (input, samples) = queue::queue(true);
         let crossfade = Arc::new(Mutex::new(None));
         let paused = Arc::new(AtomicBool::new(false));
+        let callback_ticks = Arc::new(AtomicU64::new(0));
         let volume = Arc::new(AtomicU32::new(Volume::default().0));
         let speed = Arc::new(AtomicU32::new(PlaybackSpeed::default().0));
         let preserve_pitch = Arc::new(AtomicBool::new(false));
@@ -906,6 +908,7 @@ impl AacQueue {
             samples,
             crossfade: Arc::clone(&crossfade),
             paused: Arc::clone(&paused),
+            callback_ticks: Arc::clone(&callback_ticks),
             volume: Arc::clone(&volume),
             pause_frame: false,
             frame_gain: 1.0,
@@ -925,6 +928,7 @@ impl AacQueue {
             input,
             crossfade,
             paused,
+            callback_ticks,
             volume,
             speed,
             preserve_pitch,
@@ -955,6 +959,21 @@ impl AacQueue {
     /// Pauses or resumes the entire output at a sample-frame boundary.
     pub fn set_paused(&self, paused: bool) {
         self.paused.store(paused, Ordering::Release);
+    }
+
+    /// Monotonic counter incremented on every audio frame pulled by the output device.
+    pub(crate) fn callback_ticks(&self) -> u64 {
+        self.callback_ticks.load(Ordering::Relaxed)
+    }
+
+    /// Whether an OS audio output device stream is currently attached.
+    pub(crate) fn has_device(&self) -> bool {
+        self.output.has_device()
+    }
+
+    /// Releases the underlying OS audio output stream without destroying the queue state.
+    pub(crate) fn release_device(&mut self) {
+        self.output.release_device();
     }
 
     pub(crate) fn volume(&self) -> Volume {
@@ -1467,6 +1486,7 @@ struct QueueSamples {
     samples: SourcesQueueOutput,
     crossfade: Arc<Mutex<Option<ActiveCrossfade>>>,
     paused: Arc<AtomicBool>,
+    callback_ticks: Arc<AtomicU64>,
     volume: Arc<AtomicU32>,
     pause_frame: bool,
     frame_gain: f32,
@@ -1485,6 +1505,7 @@ struct QueueSamples {
 impl QueueSamples {
     fn next_mixed_sample(&mut self) -> f32 {
         if self.frame_position == 0 {
+            self.callback_ticks.fetch_add(1, Ordering::Relaxed);
             self.pause_frame = self.paused.load(Ordering::Acquire);
             self.frame_gain = f32::from_bits(self.volume.load(Ordering::Relaxed));
         }

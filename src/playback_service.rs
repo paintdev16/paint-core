@@ -1460,6 +1460,14 @@ enum Phase {
         announced: bool,
         _reader: Option<ReaderGuard>,
     },
+    Suspended {
+        audio: Option<Audio>,
+        duration: Option<Duration>,
+        loudness_lufs: LoudnessBits,
+        codec: Option<AudioCodec>,
+        bitrate_bps: Option<u32>,
+        announced: bool,
+    },
 }
 
 impl Slot {
@@ -1469,14 +1477,15 @@ impl Slot {
             automatic: self.automatic,
             cycle: self.revisiting.map_or(cycle, |visit| visit.cycle),
             started: self.revisiting.is_some_and(|visit| visit.started)
-                || matches!(&self.phase, Phase::Ready { ticket, announced, .. } if *announced || ticket.started()),
+                || matches!(&self.phase, Phase::Ready { ticket, announced, .. } if *announced || ticket.started())
+                || matches!(&self.phase, Phase::Suspended { announced, .. } if *announced),
         }
     }
 
     fn position(&self) -> Duration {
         let elapsed = match &self.phase {
             Phase::Ready { ticket, .. } => ticket.elapsed(),
-            Phase::Loading(_, _) | Phase::Failed { .. } => Duration::ZERO,
+            Phase::Loading(_, _) | Phase::Failed { .. } | Phase::Suspended { .. } => Duration::ZERO,
         };
         self.at.saturating_add(elapsed)
     }
@@ -1508,7 +1517,7 @@ impl Slot {
                 job.abort();
             }
             Phase::Ready { ticket, .. } => ticket.cancel(),
-            Phase::Failed { .. } => {}
+            Phase::Failed { .. } | Phase::Suspended { .. } => {}
         }
         self.entry
     }
@@ -1576,9 +1585,71 @@ const RESOLVE_BUDGET: Duration = if cfg!(target_os = "android") {
 } else {
     Duration::from_secs(45)
 };
+const OUTPUT_STALL_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_STALL_REOPENS: u8 = 3;
+const IDLE_DEVICE_RELEASE_AFTER: Duration = Duration::from_secs(15);
+
+#[derive(Default)]
+struct OutputWatchdog {
+    last_ticks: u64,
+    stalled_since: Option<Instant>,
+    reopen_attempts: u8,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum StallStatus {
+    Ok,
+    Reopen,
+    Exhausted,
+}
+
+impl OutputWatchdog {
+    fn reset(&mut self, current_ticks: u64) {
+        self.last_ticks = current_ticks;
+        self.stalled_since = None;
+    }
+
+    fn clear_attempts(&mut self) {
+        self.reopen_attempts = 0;
+    }
+
+    fn observe(&mut self, active: bool, current_ticks: u64, now: Instant) -> StallStatus {
+        if !active {
+            self.reset(current_ticks);
+            return StallStatus::Ok;
+        }
+        if current_ticks != self.last_ticks {
+            self.last_ticks = current_ticks;
+            self.stalled_since = None;
+            self.reopen_attempts = 0;
+            return StallStatus::Ok;
+        }
+        let started = *self.stalled_since.get_or_insert(now);
+        if now.duration_since(started) < OUTPUT_STALL_TIMEOUT {
+            return StallStatus::Ok;
+        }
+        if self.reopen_attempts >= MAX_STALL_REOPENS {
+            self.stalled_since = None;
+            return StallStatus::Exhausted;
+        }
+        self.reopen_attempts += 1;
+        self.stalled_since = None;
+        StallStatus::Reopen
+    }
+}
+
+fn local_audio_for_suspend(audio: &Audio) -> Option<Audio> {
+    match audio {
+        Audio::Local(_) | Audio::LocalFile(_) | Audio::BufferedOpus { .. } => Some(audio.clone()),
+        Audio::Remote(_) | Audio::Hls(_) | Audio::Dash(_) => None,
+    }
+}
 
 struct Actor {
     output: AacQueue,
+    output_released: bool,
+    paused_since: Option<Instant>,
+    output_watchdog: OutputWatchdog,
     loader: Loader,
     decoder: Arc<Semaphore>,
     bg_decoder: Arc<Semaphore>,
@@ -1626,6 +1697,9 @@ impl Actor {
     fn new(output: AacQueue, loader: Loader, channels: ActorChannels) -> Self {
         Self {
             output,
+            output_released: false,
+            paused_since: None,
+            output_watchdog: OutputWatchdog::default(),
             loader,
             decoder: Arc::new(Semaphore::new(2)),
             bg_decoder: Arc::new(Semaphore::new(2)),
@@ -1689,35 +1763,47 @@ impl Actor {
                     let _ = reply.send(result);
                 }
                 _ = tick.tick() => {
-                    if let Err(error) = self.output.check_output() {
-                        crate::android_diag(&format!("output check failed: {error}; attempting reopen"));
-                        let resume_slot = self.current.as_ref().map(|slot| {
-                            (slot.entry.clone(), slot.position(), !self.paused)
-                        });
-                        if let Ok(reopened) = self.reopen_output() {
-                            self.output = reopened;
-                            if let Some((entry, pos, was_playing)) = resume_slot {
-                                self.cancel_seek();
-                                if let Some(staged) = self.staged.take() {
-                                    staged.stop();
-                                    self.pending.release_reservation();
-                                }
-                                if let Some(prev) = self.current.take() {
-                                    prev.stop();
-                                }
-                                self.current = Some(self.prepare(entry, pos, None));
-                                self.running = was_playing;
-                                self.paused = !was_playing;
-                            }
+                    if !self.output_released {
+                        if let Err(error) = self.output.check_output() {
+                            crate::android_diag(&format!("output check failed: {error}; attempting reopen"));
+                            self.handle_output_failure(&error.to_string(), false);
                             self.publish();
                             continue;
                         }
-                        self.report_error(self.current.as_ref().map(|slot| slot.entry.clone()), error.to_string());
-                        self.reset();
-                        self.pending.cancel_loads();
-                        self.running = false;
-                        self.publish();
-                        break;
+                        if self.paused && self.seek.is_none() && self.improve.is_none() {
+                            self.suspend_output_if_idle();
+                        }
+                        let stall_active = self.output.has_device()
+                            && !self.paused
+                            && self.running
+                            && matches!(self.current, Some(Slot { phase: Phase::Ready { .. }, .. }));
+                        match self.output_watchdog.observe(
+                            stall_active,
+                            self.output.callback_ticks(),
+                            Instant::now(),
+                        ) {
+                            StallStatus::Ok => {}
+                            StallStatus::Reopen => {
+                                crate::android_diag("output callback stalled; attempting reopen");
+                                self.handle_output_failure(
+                                    "la salida de audio dejó de responder",
+                                    false,
+                                );
+                                self.publish();
+                                continue;
+                            }
+                            StallStatus::Exhausted => {
+                                crate::android_diag("output callback stall exhausted reopens; pausing");
+                                self.handle_output_failure(
+                                    "la salida de audio no responde; vuelve a pulsar reproducir",
+                                    true,
+                                );
+                                self.publish();
+                                continue;
+                            }
+                        }
+                    } else {
+                        self.output_watchdog.reset(0);
                     }
                     if self.sleep_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                         self.stop_playback();
@@ -1753,13 +1839,19 @@ impl Actor {
     fn apply(&mut self, action: Action) -> Result<(), PlaybackServiceError> {
         match action {
             Action::Play(entry) => {
+                self.output_watchdog.clear_attempts();
+                if !self.ensure_output() {
+                    return Ok(());
+                }
                 self.reset();
                 self.forward.clear();
                 self.played.clear();
                 self.ab_repeat = None;
                 self.running = true;
                 self.paused = false;
+                self.paused_since = None;
                 self.failed = false;
+                self.output_watchdog.reset(self.output.callback_ticks());
                 self.current = Some(self.prepare(entry, Duration::ZERO, None));
                 self.prune_authorized();
             }
@@ -1769,6 +1861,12 @@ impl Actor {
                 data,
             } => {
                 data.lease.validate()?;
+                if matches!(placement, AuthorizedPlacement::Play) {
+                    self.output_watchdog.clear_attempts();
+                    if !self.ensure_output() {
+                        return Ok(());
+                    }
+                }
                 self.authorized.insert(entry.id, data);
                 match placement {
                     AuthorizedPlacement::Play => {
@@ -1777,7 +1875,9 @@ impl Actor {
                         self.played.clear();
                         self.running = true;
                         self.paused = false;
+                        self.paused_since = None;
                         self.failed = false;
+                        self.output_watchdog.reset(self.output.callback_ticks());
                         self.current = Some(self.prepare(entry, Duration::ZERO, None));
                         self.prune_authorized();
                     }
@@ -1841,6 +1941,10 @@ impl Actor {
                 placement,
             } => match placement {
                 PlaylistPlacement::Replace => {
+                    self.output_watchdog.clear_attempts();
+                    if !self.ensure_output() {
+                        return Ok(());
+                    }
                     self.reset();
                     self.forward.clear();
                     self.played.clear();
@@ -1849,7 +1953,9 @@ impl Actor {
                     self.pending.set_shuffle(shuffle);
                     self.running = true;
                     self.paused = false;
+                    self.paused_since = None;
                     self.failed = false;
+                    self.output_watchdog.reset(self.output.callback_ticks());
                     self.pending.push_playlist(playlist_id, loader);
                 }
                 PlaylistPlacement::Append => {
@@ -1864,19 +1970,34 @@ impl Actor {
                     self.pending.push_playlist_front(playlist_id, loader);
                 }
             },
-            Action::Pause => self.paused = true,
+            Action::Pause => {
+                self.paused = true;
+                self.paused_since.get_or_insert_with(Instant::now);
+                self.output_watchdog.reset(self.output.callback_ticks());
+            }
             Action::Resume => {
-                if let Some(slot) = self.current.as_ref()
-                    && let Phase::Failed { audio } = &slot.phase
-                {
-                    self.recovered_entry = None;
-                    self.recovery_count = 0;
-                    self.recovery_origin = None;
-                    let local = audio
-                        .as_ref()
-                        .filter(|audio| !matches!(audio, Audio::Remote(_)))
-                        .cloned();
-                    self.current = Some(self.continue_slot(slot, slot.at, local));
+                self.output_watchdog.clear_attempts();
+                if !self.ensure_output() {
+                    return Ok(());
+                }
+                if let Some(slot) = self.current.as_ref() {
+                    match &slot.phase {
+                        Phase::Failed { audio } => {
+                            self.recovered_entry = None;
+                            self.recovery_count = 0;
+                            self.recovery_origin = None;
+                            let local = audio.as_ref().and_then(local_audio_for_suspend);
+                            self.current = Some(self.continue_slot(slot, slot.at, local));
+                        }
+                        Phase::Suspended { audio, .. } => {
+                            self.recovered_entry = None;
+                            self.recovery_count = 0;
+                            self.recovery_origin = None;
+                            let local = audio.as_ref().and_then(local_audio_for_suspend);
+                            self.current = Some(self.continue_slot(slot, slot.at, local));
+                        }
+                        _ => {}
+                    }
                 }
                 if !self.running
                     && self.current.is_none()
@@ -1888,7 +2009,9 @@ impl Actor {
                 }
                 self.running = true;
                 self.paused = false;
+                self.paused_since = None;
                 self.failed = false;
+                self.output_watchdog.reset(self.output.callback_ticks());
             }
             Action::SetAuthorizedSession { lease, provider } => {
                 self.active_lease = lease;
@@ -1912,6 +2035,9 @@ impl Actor {
                 entry,
                 at,
             } => {
+                if self.output_released && !self.paused && !self.ensure_output() {
+                    return Ok(());
+                }
                 let current = self
                     .current
                     .take_if(|slot| slot.entry.id == expected_id)
@@ -1920,6 +2046,7 @@ impl Actor {
                 self.cancel_seek();
                 self.ab_repeat = None;
                 self.failed = false;
+                self.output_watchdog.reset(self.output.callback_ticks());
                 self.current = Some(self.prepare(entry, at, None));
                 self.prune_authorized();
             }
@@ -2016,6 +2143,15 @@ impl Actor {
                     .ok_or(PlaybackServiceError::StaleEntry)?;
                 if let Some(lease) = &track.authorized {
                     lease.validate()?;
+                }
+                if let Phase::Suspended { duration, .. } = &track.phase {
+                    if duration.is_some_and(|d| position >= d) {
+                        return Err(PlaybackServiceError::Position);
+                    }
+                    if let Some(slot) = self.current.as_mut() {
+                        slot.at = position;
+                    }
+                    return Ok(());
                 }
                 let Phase::Ready {
                     ticket,
@@ -2149,7 +2285,9 @@ impl Actor {
         self.sleep_deadline = None;
         self.running = false;
         self.paused = false;
+        self.paused_since = None;
         self.failed = false;
+        self.output_watchdog.reset(self.output.callback_ticks());
         self.prune_authorized();
     }
 
@@ -3400,6 +3538,181 @@ impl Actor {
         }
     }
 
+    fn ensure_output(&mut self) -> bool {
+        if !self.output_released {
+            return true;
+        }
+        match self.reopen_output() {
+            Ok(reopened) => {
+                self.suspend_current_slot();
+                self.output = reopened;
+                self.output_released = false;
+                self.output_watchdog.reset(self.output.callback_ticks());
+                crate::android_diag("output reopened after idle pause");
+                true
+            }
+            Err(error) => {
+                self.report_error(
+                    self.current.as_ref().map(|slot| slot.entry.clone()),
+                    error.to_string(),
+                );
+                self.paused = true;
+                self.paused_since.get_or_insert_with(Instant::now);
+                false
+            }
+        }
+    }
+
+    fn suspend_current_slot(&mut self) {
+        self.cancel_seek();
+        if let Some(staged) = self.staged.take() {
+            staged.stop();
+            self.pending.release_reservation();
+        }
+        self.output.clear();
+        if let Some(slot) = self.current.take() {
+            let pos = slot.position();
+            let Slot {
+                entry,
+                automatic,
+                revisiting,
+                authorized,
+                phase,
+                ..
+            } = slot;
+            let phase = match phase {
+                Phase::Ready {
+                    ticket,
+                    audio,
+                    duration,
+                    loudness_lufs,
+                    codec,
+                    bitrate_bps,
+                    announced,
+                    ..
+                } => {
+                    let keep_audio = local_audio_for_suspend(&audio);
+                    match &audio {
+                        Audio::Remote(src) => src.cancel(),
+                        Audio::Hls(src) => src.cancel(),
+                        Audio::Dash(src) => src.cancel(),
+                        _ => {}
+                    }
+                    ticket.cancel();
+                    Phase::Suspended {
+                        audio: keep_audio,
+                        duration,
+                        loudness_lufs,
+                        codec,
+                        bitrate_bps,
+                        announced,
+                    }
+                }
+                Phase::Loading(job, cancel) => {
+                    cancel.cancel();
+                    job.abort();
+                    Phase::Suspended {
+                        audio: None,
+                        duration: None,
+                        loudness_lufs: LoudnessBits::default(),
+                        codec: None,
+                        bitrate_bps: None,
+                        announced: false,
+                    }
+                }
+                other @ (Phase::Failed { .. } | Phase::Suspended { .. }) => other,
+            };
+            self.current = Some(Slot {
+                entry,
+                at: pos,
+                phase,
+                automatic,
+                revisiting,
+                authorized,
+            });
+        }
+    }
+
+    fn suspend_output_if_idle(&mut self) {
+        if self.output_released || !self.output.has_device() {
+            return;
+        }
+        if !self
+            .paused_since
+            .is_some_and(|since| since.elapsed() >= IDLE_DEVICE_RELEASE_AFTER)
+        {
+            return;
+        }
+        self.suspend_current_slot();
+        self.output.release_device();
+        self.output_released = true;
+        self.output_watchdog.reset(0);
+        crate::android_diag("output released after idle pause");
+    }
+
+    fn handle_output_failure(&mut self, reason: &str, force_pause: bool) {
+        if !force_pause {
+            let resume_slot = self.current.as_ref().map(|slot| {
+                let local = match &slot.phase {
+                    Phase::Ready { audio, .. } => local_audio_for_suspend(audio),
+                    Phase::Suspended { audio, .. } | Phase::Failed { audio } => {
+                        audio.as_ref().and_then(local_audio_for_suspend)
+                    }
+                    Phase::Loading(_, _) => None,
+                };
+                (
+                    slot.entry.clone(),
+                    slot.position(),
+                    !self.paused,
+                    local,
+                    slot.automatic,
+                    slot.revisiting,
+                    slot.authorized.clone(),
+                )
+            });
+            if let Ok(reopened) = self.reopen_output() {
+                self.output = reopened;
+                self.output_released = false;
+                self.output_watchdog.reset(self.output.callback_ticks());
+                if let Some((entry, pos, was_playing, local, automatic, revisiting, authorized)) =
+                    resume_slot
+                {
+                    self.cancel_seek();
+                    if let Some(staged) = self.staged.take() {
+                        staged.stop();
+                        self.pending.release_reservation();
+                    }
+                    if let Some(prev) = self.current.take() {
+                        prev.stop();
+                    }
+                    self.current = Some(Slot {
+                        automatic,
+                        revisiting,
+                        ..self.prepare_bound(entry, pos, local, authorized.map(Some))
+                    });
+                    self.running = was_playing;
+                    self.paused = !was_playing;
+                    self.paused_since = if was_playing {
+                        None
+                    } else {
+                        Some(Instant::now())
+                    };
+                }
+                return;
+            }
+        }
+        self.report_error(
+            self.current.as_ref().map(|slot| slot.entry.clone()),
+            reason.to_owned(),
+        );
+        self.suspend_current_slot();
+        self.output.release_device();
+        self.output_released = true;
+        self.output_watchdog.reset(0);
+        self.paused = true;
+        self.paused_since = Some(Instant::now());
+    }
+
     fn reopen_output(&self) -> Result<AacQueue, AacPlaybackError> {
         let reopened = AacQueue::open_default()?;
         let _ = reopened.set_volume(self.output.volume().linear());
@@ -4200,6 +4513,28 @@ impl Actor {
                 if ticket.started() {
                     snapshot.state = PlaybackServiceState::Playing;
                 }
+            } else if let Phase::Suspended {
+                audio,
+                duration,
+                loudness_lufs,
+                codec,
+                bitrate_bps,
+                ..
+            } = &slot.phase
+            {
+                snapshot.local_audio = audio
+                    .as_ref()
+                    .map(|a| matches!(a, Audio::Local(_) | Audio::LocalFile(_)));
+                snapshot.duration = *duration;
+                snapshot.active_codec = *codec;
+                snapshot.active_bitrate_bps = *bitrate_bps;
+                if normalization_enabled {
+                    snapshot.loudness_lufs = *loudness_lufs;
+                }
+                if let Some(duration) = duration {
+                    snapshot.position = snapshot.position.min(*duration);
+                }
+                snapshot.state = PlaybackServiceState::Paused;
             }
             if matches!(slot.phase, Phase::Failed { .. }) {
                 snapshot.state = PlaybackServiceState::Failed;

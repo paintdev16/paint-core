@@ -478,6 +478,14 @@ impl PlaybackOutput {
         }
     }
 
+    pub(crate) fn has_device(&self) -> bool {
+        self.device.is_some()
+    }
+
+    pub(crate) fn release_device(&mut self) {
+        self.device = None;
+    }
+
     fn check(&self) -> Result<(), LocalPlaybackError> {
         match self.fault.get() {
             Some(error) => Err(LocalPlaybackError::OutputStream(error.clone())),
