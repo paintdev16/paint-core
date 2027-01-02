@@ -31,6 +31,7 @@ const STREAM_CACHE_MAX_ENTRIES: usize = 64;
 
 static VISITOR: VisitorCache = VisitorCache {
     value: Mutex::const_new(None),
+    epoch: std::sync::atomic::AtomicU64::new(0),
 };
 static STREAM_CACHE: std::sync::Mutex<Vec<CachedStream>> = std::sync::Mutex::new(Vec::new());
 /// Enabled once a progressive `VISIONOS` file is refused with HTTP 403 past 1 MiB
@@ -42,7 +43,7 @@ static VISIONOS_HLS_MODE: std::sync::atomic::AtomicBool =
 const REFUSAL_TTL: Duration = Duration::from_secs(10 * 60);
 const MAX_REFUSAL_ENTRIES: usize = 256;
 const TV_REST_AFTER_FAILURES: u32 = 3;
-const TV_REST_DURATION: Duration = Duration::from_secs(15 * 60);
+const TV_REST_DURATION: Duration = Duration::from_secs(10 * 60);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum ClientKind {
@@ -56,12 +57,12 @@ static REFUSALS: std::sync::Mutex<Vec<(String, ClientKind, Instant)>> =
 
 struct TvHealth {
     consecutive_failures: u32,
-    resting_until: Option<Instant>,
+    resting_from: Option<Instant>,
 }
 
 static TV_HEALTH: std::sync::Mutex<TvHealth> = std::sync::Mutex::new(TvHealth {
     consecutive_failures: 0,
-    resting_until: None,
+    resting_from: None,
 });
 
 fn is_client_refused(video_id: &str, kind: ClientKind) -> bool {
@@ -82,15 +83,10 @@ fn note_client_refusal(video_id: &str, kind: ClientKind) {
 }
 
 fn is_tv_resting() -> bool {
-    let mut health = TV_HEALTH.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(until) = health.resting_until {
-        if Instant::now() < until {
-            return true;
-        }
-        health.resting_until = None;
-        health.consecutive_failures = 0;
-    }
-    false
+    let health = TV_HEALTH.lock().unwrap_or_else(|e| e.into_inner());
+    health
+        .resting_from
+        .is_some_and(|at| Instant::now().saturating_duration_since(at) < TV_REST_DURATION)
 }
 
 fn is_transient_network_error(error: &NativeSourceError) -> bool {
@@ -104,20 +100,84 @@ pub(crate) fn reset_client_health() {
     REFUSALS.lock().unwrap_or_else(|e| e.into_inner()).clear();
     let mut health = TV_HEALTH.lock().unwrap_or_else(|e| e.into_inner());
     health.consecutive_failures = 0;
-    health.resting_until = None;
+    health.resting_from = None;
 }
 
-fn note_tv_outcome(ok: bool) {
+/// Clears all in-memory playback state tied to the previous session (guest `VISITOR_DATA`,
+/// client refusals, `TVHTML5` rest window, and `VISIONOS_HLS_MODE`) so signing out matches
+/// a clean process restart without deleting user downloads or settings.
+pub(crate) fn reset_session_state() {
+    reset_client_health();
+    VISIONOS_HLS_MODE.store(false, std::sync::atomic::Ordering::Release);
+    VISITOR.clear();
+    crate::android_diag("session state cleared (visitor, client health, HLS mode)");
+}
+
+/// Mirrors `grapedjuice/aeri/src/tv.rs::Record::worked`: a success started before
+/// the rest window began does not end the rest.
+fn note_tv_worked(asked: Instant) {
     let mut health = TV_HEALTH.lock().unwrap_or_else(|e| e.into_inner());
-    if ok {
+    if health
+        .resting_from
+        .is_none_or(|at| asked.saturating_duration_since(at) >= TV_REST_DURATION)
+    {
         health.consecutive_failures = 0;
-        health.resting_until = None;
+        health.resting_from = None;
+    }
+}
+
+/// Mirrors `grapedjuice/aeri/src/tv.rs::Record::refused`.
+fn note_tv_refused(cut_off: bool, now: Instant) {
+    let mut health = TV_HEALTH.lock().unwrap_or_else(|e| e.into_inner());
+    health.consecutive_failures = if cut_off {
+        TV_REST_AFTER_FAILURES
     } else {
-        health.consecutive_failures = health.consecutive_failures.saturating_add(1);
-        if health.consecutive_failures >= TV_REST_AFTER_FAILURES {
-            health.resting_until = Some(Instant::now() + TV_REST_DURATION);
-            crate::android_diag("TVHTML5 resting for 15m after repeated failures");
+        health.consecutive_failures.saturating_add(1)
+    };
+    if health.consecutive_failures >= TV_REST_AFTER_FAILURES {
+        health.resting_from = Some(now);
+        crate::android_diag("TVHTML5 resting for 10m after repeated turned-away failures");
+    }
+}
+
+/// Sanitizes untrusted diagnostic strings before sending them to `PaintCoreDiag`:
+/// strips control characters/newlines, redacts any URL, and caps length to 160 chars.
+pub(crate) fn sanitize_diag(raw: &str) -> String {
+    let without_urls = if raw.contains("http://") || raw.contains("https://") {
+        raw.split_whitespace()
+            .filter(|token| {
+                let lower = token.to_ascii_lowercase();
+                !lower.starts_with("http://") && !lower.starts_with("https://")
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    } else {
+        raw.to_owned()
+    };
+    let mut out = String::with_capacity(without_urls.len().min(160));
+    let mut prev_space = true;
+    for ch in without_urls.chars() {
+        if ch.is_control() || ch.is_whitespace() {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch);
+            prev_space = false;
         }
+        if out.chars().count() >= 160 {
+            break;
+        }
+    }
+    out.trim_end().to_owned()
+}
+
+pub(crate) fn ip_family(addr: Option<std::net::SocketAddr>) -> &'static str {
+    match addr {
+        Some(std::net::SocketAddr::V4(_)) => "V4",
+        Some(std::net::SocketAddr::V6(_)) => "V6",
+        None => "?",
     }
 }
 
@@ -366,17 +426,29 @@ pub(crate) async fn http_client() -> Result<Client, NativeSourceError> {
     crate::network::shared_client(USER_AGENT).map_err(|error| transport("la inicialización", error))
 }
 
-/// Prewarms the shared HTTP client and guest `VISITOR_DATA` in the background.
+/// Prewarms the shared HTTP client, guest `VISITOR_DATA`, and `Script::Tv` in the background.
 pub(crate) fn prewarm() {
     tokio::spawn(async {
         let Ok(client) = http_client().await else {
             return;
         };
-        let _ = VISITOR.get_or_fetch(fetch_visitor_best_effort(&client, HOME)).await;
+        let visitor_fut = VISITOR.get_or_fetch(fetch_visitor_best_effort(&client, HOME));
+        let solver = crate::jsc::global_solver();
+        let tv_script_fut = solver.player(&client, crate::jsc::Script::Tv);
+        let (_, tv_res) = tokio::join!(visitor_fut, tv_script_fut);
+        if let Err(err) = tv_res {
+            crate::android_diag(&format!(
+                "prewarm Script::Tv failed: {}",
+                sanitize_diag(&err.to_string())
+            ));
+        } else {
+            crate::android_diag("prewarm Script::Tv ready");
+        }
     });
 }
 
 struct CachedVisitor {
+    epoch: u64,
     expires_at: Instant,
     value: Option<String>,
 }
@@ -384,18 +456,24 @@ struct CachedVisitor {
 #[derive(Default)]
 struct VisitorCache {
     value: Mutex<Option<CachedVisitor>>,
+    epoch: std::sync::atomic::AtomicU64,
 }
 
 impl VisitorCache {
+    fn clear(&self) {
+        self.epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+
     async fn get_or_fetch(
         &self,
         fetch: impl Future<Output = Result<Option<String>, NativeSourceError>>,
     ) -> Result<Option<String>, NativeSourceError> {
         // A single refresh runs on a miss. Cancelling it releases the lock for the next caller.
         let mut value = self.value.lock().await;
+        let current_epoch = self.epoch.load(std::sync::atomic::Ordering::Acquire);
         if let Some(cached) = value
             .as_ref()
-            .filter(|cached| Instant::now() < cached.expires_at)
+            .filter(|cached| cached.epoch == current_epoch && Instant::now() < cached.expires_at)
         {
             return Ok(cached.value.clone());
         }
@@ -406,6 +484,26 @@ impl VisitorCache {
             NO_VISITOR_TTL
         };
         *value = Some(CachedVisitor {
+            epoch: self.epoch.load(std::sync::atomic::Ordering::Acquire),
+            expires_at: Instant::now() + ttl,
+            value: visitor.clone(),
+        });
+        Ok(visitor)
+    }
+
+    async fn refresh(
+        &self,
+        fetch: impl Future<Output = Result<Option<String>, NativeSourceError>>,
+    ) -> Result<Option<String>, NativeSourceError> {
+        let mut value = self.value.lock().await;
+        let visitor = fetch.await?;
+        let ttl = if visitor.is_some() {
+            VISITOR_TTL
+        } else {
+            NO_VISITOR_TTL
+        };
+        *value = Some(CachedVisitor {
+            epoch: self.epoch.load(std::sync::atomic::Ordering::Acquire),
             expires_at: Instant::now() + ttl,
             value: visitor.clone(),
         });
@@ -480,10 +578,14 @@ pub(crate) async fn stream_with_quality_and_auth(
                     .await
                     {
                         Ok((client, src)) => Ok((client, src, true)),
-                        Err(auth_error) if should_fallback_to_anonymous(&auth_error) => {
-                            Err(anon_error)
+                        Err(auth_error) => {
+                            crate::android_diag(&format!(
+                                "auth fallback failed vid={video_id} anon={anon_error:?} auth={auth_error:?}"
+                            ));
+                            // Surface the real authenticated client error instead of masking it
+                            // with anonymous VISIONOS's LoginRequired.
+                            Err(auth_error)
                         }
-                        Err(auth_error) => Err(auth_error),
                     }
                 }
                 Err(error) => Err(error),
@@ -572,18 +674,16 @@ struct ResolvedHls {
     live: Option<crate::hls_audio::HlsLiveConfig>,
 }
 
-async fn resolve_hls_playlist(
-    video_id: &str,
-    auth: Option<&crate::AuthenticatedClient>,
-) -> Result<(Client, ResolvedHls), NativeSourceError> {
-    let client = http_client().await?;
-    let visitor = if auth.is_some() {
-        None
-    } else {
-        VISITOR
-            .get_or_fetch(fetch_visitor_best_effort(&client, HOME))
-            .await?
-    };
+fn should_retry_visionos(error: &NativeSourceError) -> bool {
+    matches!(
+        error,
+        NativeSourceError::LoginRequired
+            | NativeSourceError::Http(StatusCode::FORBIDDEN)
+            | NativeSourceError::Unplayable
+    )
+}
+
+fn visionos_body(video_id: &str, visitor: Option<&str>) -> Value {
     let mut profile = json!({
         "clientName": "VISIONOS",
         "clientVersion": CLIENT_VERSION,
@@ -593,45 +693,231 @@ async fn resolve_hls_playlist(
         "osVersion": "26.5.23O471",
         "userAgent": USER_AGENT,
         "hl": "en",
-        "gl": "PE"
+        "gl": "US"
     });
+    if let Some(visitor) = visitor {
+        profile["visitorData"] = Value::String(visitor.to_owned());
+    }
+    json!({
+        "videoId": video_id,
+        "context": {"client": profile},
+        "contentCheckOk": true,
+        "racyCheckOk": true
+    })
+}
+
+async fn send_visionos_once(
+    client: &Client,
+    video_id: &str,
+    visitor: Option<&str>,
+    context_label: &str,
+) -> (Result<Value, NativeSourceError>, &'static str) {
+    let started = Instant::now();
     let mut request = client
         .post(PLAYER)
+        .header("User-Agent", USER_AGENT)
         .header("X-YouTube-Client-Name", "101")
-        .header("X-YouTube-Client-Version", CLIENT_VERSION);
+        .header("X-YouTube-Client-Version", CLIENT_VERSION)
+        .header(ORIGIN, PLAYER_ORIGIN);
     if let Some(visitor) = visitor {
-        request = request.header("X-Goog-Visitor-Id", &visitor);
-        profile["visitorData"] = Value::String(visitor);
+        request = request.header("X-Goog-Visitor-Id", visitor);
     }
-    request = if let Some(auth_client) = auth {
-        auth_client
-            .sign_player_request(request, PLAYER_ORIGIN)
-            .map_err(|_| NativeSourceError::LoginRequired)?
-    } else {
-        request.header(ORIGIN, PLAYER_ORIGIN)
+    let resp = match tokio::time::timeout(
+        Duration::from_secs(8),
+        request.json(&visionos_body(video_id, visitor)).send(),
+    )
+    .await
+    {
+        Ok(Ok(r)) => r,
+        Ok(Err(err)) => {
+            crate::android_diag(&format!(
+                "VISIONOS[{context_label}] vid={video_id} transport err elapsed={}ms",
+                started.elapsed().as_millis()
+            ));
+            return (Err(transport("la consulta del reproductor", err)), "?");
+        }
+        Err(_) => {
+            crate::android_diag(&format!(
+                "VISIONOS[{context_label}] vid={video_id} timeout elapsed={}ms",
+                started.elapsed().as_millis()
+            ));
+            return (Err(NativeSourceError::Timeout("la consulta del reproductor")), "?");
+        }
     };
-    let resp = request
-        .json(&json!({
-            "videoId": video_id,
-            "context": {"client": profile},
-            "contentCheckOk": true,
-            "racyCheckOk": true
-        }))
-        .send()
-        .await
-        .map_err(|error| transport("la consulta HLS del reproductor", error))?;
-    if let Some(auth_client) = auth {
-        auth_client.rotate_cookies(resp.headers());
+    let ip = ip_family(resp.remote_addr());
+    let status = resp.status();
+    let elapsed_ms = started.elapsed().as_millis();
+    if !status.is_success() {
+        crate::android_diag(&format!(
+            "VISIONOS[{context_label}] vid={video_id} http={} ip={ip} elapsed={elapsed_ms}ms",
+            status.as_u16()
+        ));
+        return (Err(NativeSourceError::Http(status)), ip);
     }
-    let metadata = read_metadata(resp, "la lectura HLS del reproductor").await?;
-    let player: Value =
-        serde_json::from_slice(&metadata).map_err(|_| NativeSourceError::InvalidPlayerResponse)?;
+    let metadata = match read_metadata(resp, "la lectura de la respuesta del reproductor").await {
+        Ok(bytes) => bytes,
+        Err(err) => return (Err(err), ip),
+    };
+    let player: Value = match serde_json::from_slice(&metadata) {
+        Ok(v) => v,
+        Err(_) => {
+            crate::android_diag(&format!(
+                "VISIONOS[{context_label}] vid={video_id} invalid JSON ip={ip} elapsed={elapsed_ms}ms"
+            ));
+            return (Err(NativeSourceError::InvalidPlayerResponse), ip);
+        }
+    };
     match player["playabilityStatus"]["status"].as_str() {
-        Some("OK") => {}
-        Some("LOGIN_REQUIRED") => return Err(NativeSourceError::LoginRequired),
-        Some(_) => return Err(NativeSourceError::Unplayable),
-        None => return Err(NativeSourceError::InvalidPlayerResponse),
+        Some("OK") => {
+            crate::android_diag(&format!(
+                "VISIONOS[{context_label}] vid={video_id} status=OK ip={ip} elapsed={elapsed_ms}ms"
+            ));
+            (Ok(player), ip)
+        }
+        Some("LOGIN_REQUIRED") => {
+            let reason = player["playabilityStatus"]["reason"].as_str().unwrap_or("");
+            crate::android_diag(&format!(
+                "VISIONOS[{context_label}] vid={video_id} status=LOGIN_REQUIRED reason=\"{}\" ip={ip} elapsed={elapsed_ms}ms",
+                sanitize_diag(reason)
+            ));
+            (Err(NativeSourceError::LoginRequired), ip)
+        }
+        Some(other) => {
+            let reason = player["playabilityStatus"]["reason"].as_str().unwrap_or("");
+            crate::android_diag(&format!(
+                "VISIONOS[{context_label}] vid={video_id} status={other} reason=\"{}\" ip={ip} elapsed={elapsed_ms}ms",
+                sanitize_diag(reason)
+            ));
+            (Err(NativeSourceError::Unplayable), ip)
+        }
+        None => {
+            crate::android_diag(&format!(
+                "VISIONOS[{context_label}] vid={video_id} missing playabilityStatus ip={ip} elapsed={elapsed_ms}ms"
+            ));
+            (Err(NativeSourceError::InvalidPlayerResponse), ip)
+        }
     }
+}
+
+/// Queries anonymous `VISIONOS` matching `grapedjuice/aeri`: no web cookies, `hl: "en"`,
+/// `gl: "US"`, `contentCheckOk`/`racyCheckOk`, IPv6 retry on IPv4 refusal, and one retry
+/// with fresh guest `visitorData`.
+async fn ask_visionos_player(
+    client: &Client,
+    video_id: &str,
+    context_label: &str,
+) -> Result<(Client, Value, Option<String>), NativeSourceError> {
+    let initial_visitor = VISITOR
+        .get_or_fetch(fetch_visitor_best_effort(client, HOME))
+        .await?;
+    let (first_res, first_ip) =
+        send_visionos_once(client, video_id, initial_visitor.as_deref(), context_label).await;
+    let first_err = match first_res {
+        Ok(player) => return Ok((client.clone(), player, initial_visitor)),
+        Err(err) => err,
+    };
+
+    let mut tried_ipv6 = false;
+    let mut last_err = first_err;
+    if first_ip == "V4" && should_retry_visionos(&last_err) {
+        tried_ipv6 = true;
+        if let Ok(v6_client) = crate::network::ipv6_client(USER_AGENT) {
+            let (v6_res, _) = send_visionos_once(
+                &v6_client,
+                video_id,
+                initial_visitor.as_deref(),
+                context_label,
+            )
+            .await;
+            match v6_res {
+                Ok(player) => return Ok((v6_client, player, initial_visitor)),
+                Err(v6_err) => {
+                    if !is_transient_network_error(&v6_err) {
+                        last_err = v6_err;
+                    }
+                }
+            }
+        } else {
+            crate::android_diag(&format!(
+                "VISIONOS[{context_label}] vid={video_id} ipv6 client unavailable"
+            ));
+        }
+    }
+
+    if should_retry_visionos(&last_err) {
+        crate::network::reset_clients();
+        let fresh_client = http_client().await.unwrap_or_else(|_| client.clone());
+        let fresh_visitor = VISITOR
+            .refresh(fetch_visitor_best_effort(&fresh_client, HOME))
+            .await?;
+        if fresh_visitor.is_some() && fresh_visitor != initial_visitor {
+            crate::android_diag(&format!(
+                "VISIONOS[{context_label}] vid={video_id} retrying with fresh visitorData on clean socket"
+            ));
+            let (retry_res, retry_ip) = send_visionos_once(
+                &fresh_client,
+                video_id,
+                fresh_visitor.as_deref(),
+                context_label,
+            )
+            .await;
+            match retry_res {
+                Ok(player) => return Ok((fresh_client, player, fresh_visitor)),
+                Err(retry_err) => {
+                    last_err = retry_err;
+                    if !tried_ipv6
+                        && retry_ip == "V4"
+                        && should_retry_visionos(&last_err)
+                        && let Ok(v6_client) = crate::network::ipv6_client(USER_AGENT)
+                    {
+                        let (v6_res, _) = send_visionos_once(
+                            &v6_client,
+                            video_id,
+                            fresh_visitor.as_deref(),
+                            context_label,
+                        )
+                        .await;
+                        match v6_res {
+                            Ok(player) => return Ok((v6_client, player, fresh_visitor)),
+                            Err(v6_err) => {
+                                if !is_transient_network_error(&v6_err) {
+                                    last_err = v6_err;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else if initial_visitor.is_some()
+            && matches!(
+                last_err,
+                NativeSourceError::LoginRequired | NativeSourceError::Http(StatusCode::FORBIDDEN)
+            )
+        {
+            crate::android_diag(&format!(
+                "VISIONOS[{context_label}] vid={video_id} retrying without visitorData on clean socket"
+            ));
+            let (retry_res, _) =
+                send_visionos_once(&fresh_client, video_id, None, context_label).await;
+            match retry_res {
+                Ok(player) => return Ok((fresh_client, player, None)),
+                Err(retry_err) => {
+                    if !is_transient_network_error(&retry_err) {
+                        last_err = retry_err;
+                    }
+                }
+            }
+        }
+    }
+
+    Err(last_err)
+}
+
+async fn resolve_hls_playlist(
+    video_id: &str,
+) -> Result<(Client, ResolvedHls), NativeSourceError> {
+    let base_client = http_client().await?;
+    let (client, player, _) = ask_visionos_player(&base_client, video_id, "hls").await?;
     let master_url = player["streamingData"]["hlsManifestUrl"]
         .as_str()
         .and_then(valid_audio_url)
@@ -725,46 +1011,21 @@ async fn resolve_hls_playlist(
 }
 
 /// Resolves YouTube's `itag 234` (AAC-LC) HLS audio playlist (VOD or live, with muxed
-/// MPEG-TS fallback for live broadcasts) using the `VISIONOS` client.
+/// MPEG-TS fallback for live broadcasts) using anonymous `VISIONOS` matching `aeri`.
 pub(crate) async fn stream_hls_audio(
     video_id: &str,
-    auth: Option<std::sync::Arc<crate::AuthenticatedClient>>,
+    _auth: Option<std::sync::Arc<crate::AuthenticatedClient>>,
 ) -> Result<(crate::hls_audio::HlsSource, AudioCodec, Option<u32>), NativeSourceError> {
     if !crate::is_youtube_video_id(video_id) {
         return Err(NativeSourceError::InvalidId);
     }
-    let (client, mut resolved) = match resolve_hls_playlist(video_id, None).await {
-        Ok(ok) => ok,
-        Err(anon_err)
-            if auth.is_some()
-                && matches!(
-                    anon_err,
-                    NativeSourceError::LoginRequired
-                        | NativeSourceError::Unplayable
-                        | NativeSourceError::NoAac
-                        | NativeSourceError::Http(StatusCode::BAD_REQUEST)
-                ) =>
-        {
-            match resolve_hls_playlist(video_id, auth.as_deref()).await {
-                Ok(ok) => ok,
-                Err(_) => return Err(anon_err),
-            }
-        }
-        Err(err) => return Err(err),
-    };
+    let (client, mut resolved) = resolve_hls_playlist(video_id).await?;
     let refresher = if resolved.live.is_none() {
         let refresh_id = video_id.to_owned();
-        let refresh_auth = auth.clone();
         let cb: crate::hls_audio::HlsRefresher = std::sync::Arc::new(move || {
             let id = refresh_id.clone();
-            let auth = refresh_auth.clone();
             Box::pin(async move {
-                let res = match resolve_hls_playlist(&id, None).await {
-                    Ok(ok) => Ok(ok),
-                    Err(_) if auth.is_some() => resolve_hls_playlist(&id, auth.as_deref()).await,
-                    Err(e) => Err(e),
-                };
-                let (_, fresh) = res.ok()?;
+                let (_, fresh) = resolve_hls_playlist(&id).await.ok()?;
                 fresh.live.is_none().then_some(fresh.segments)
             })
         });
@@ -772,17 +1033,10 @@ pub(crate) async fn stream_hls_audio(
     } else {
         if let Some(live_cfg) = resolved.live.as_mut() {
             let refresh_id = video_id.to_owned();
-            let refresh_auth = auth.clone();
             let cb: crate::hls_audio::LivePlaylistRefresher = std::sync::Arc::new(move || {
                 let id = refresh_id.clone();
-                let auth = refresh_auth.clone();
                 Box::pin(async move {
-                    let res = match resolve_hls_playlist(&id, None).await {
-                        Ok(ok) => Ok(ok),
-                        Err(_) if auth.is_some() => resolve_hls_playlist(&id, auth.as_deref()).await,
-                        Err(e) => Err(e),
-                    };
-                    let (_, fresh) = res.ok()?;
+                    let (_, fresh) = resolve_hls_playlist(&id).await.ok()?;
                     fresh.live.map(|l| l.media_url)
                 })
             });
@@ -973,6 +1227,7 @@ fn should_try_authenticated(error: &NativeSourceError) -> bool {
     )
 }
 
+#[cfg(test)]
 fn should_fallback_to_anonymous(error: &NativeSourceError) -> bool {
     matches!(
         error,
@@ -1051,7 +1306,7 @@ async fn resolve_ios_producer_format(
         "osVersion": "18.3.2.22D82",
         "userAgent": IOS_PRODUCER_UA,
         "hl": "en",
-        "gl": "PE"
+        "gl": "US"
     });
     let mut request = client
         .post(PLAYER)
@@ -1063,6 +1318,7 @@ async fn resolve_ios_producer_format(
         request = request.header("X-Goog-Visitor-Id", v);
         profile["visitorData"] = Value::String(v.to_owned());
     }
+    let started = Instant::now();
     let resp = request
         .json(&json!({
             "videoId": video_id,
@@ -1073,10 +1329,29 @@ async fn resolve_ios_producer_format(
         .send()
         .await
         .map_err(|error| transport("la consulta iOS Producer del reproductor", error))?;
+    let ip = ip_family(resp.remote_addr());
+    let status = resp.status();
+    let elapsed_ms = started.elapsed().as_millis();
+    if !status.is_success() {
+        crate::android_diag(&format!(
+            "IOS_PRODUCER vid={video_id} http={} ip={ip} elapsed={elapsed_ms}ms",
+            status.as_u16()
+        ));
+        return Err(NativeSourceError::Http(status));
+    }
     let metadata = read_metadata(resp, "la lectura iOS Producer del reproductor").await?;
     let player: Value =
         serde_json::from_slice(&metadata).map_err(|_| NativeSourceError::InvalidPlayerResponse)?;
-    select_format_with_limit(&player, quality, Some(AudioCodec::Aac), max_length)
+    let res = select_format_with_limit(&player, quality, Some(AudioCodec::Aac), max_length);
+    if res.is_err() {
+        let p_status = player["playabilityStatus"]["status"].as_str().unwrap_or("?");
+        let reason = player["playabilityStatus"]["reason"].as_str().unwrap_or("");
+        crate::android_diag(&format!(
+            "IOS_PRODUCER vid={video_id} status={p_status} reason=\"{}\" ip={ip} elapsed={elapsed_ms}ms",
+            sanitize_diag(reason)
+        ));
+    }
+    res
 }
 
 async fn resolve_format_with_limit(
@@ -1091,60 +1366,150 @@ async fn resolve_format_with_limit(
     }
 
     let scope = stream_scope(auth)?;
-    let client = http_client().await?;
+    let base_client = http_client().await?;
     if let Some(cached) = get_cached_stream(video_id, quality, preferred_codec, &scope).await
         && cached.length <= max_length
     {
         stream_scope(auth)?;
-        return Ok((client, cached));
+        return Ok((base_client, cached));
     }
-    // Never let a slow homepage HTML fetch block /player indefinitely.
-    let visitor = if auth.is_some() {
-        None
-    } else {
-        VISITOR
-            .get_or_fetch(fetch_visitor_best_effort(&client, HOME))
-            .await?
-    };
 
-    // The public visionOS profile returns a direct AAC format for eligible tracks.
-    let mut profile = json!({
-        "clientName": "VISIONOS",
-        "clientVersion": CLIENT_VERSION,
-        "deviceMake": "Apple",
-        "deviceModel": "RealityDevice17,1",
-        "osName": "visionOS",
-        "osVersion": "26.5.23O471",
-        "userAgent": USER_AGENT,
-        "hl": "en",
-        "gl": "PE"
-    });
-    let mut request = client
-        .post(PLAYER)
-        .header("X-YouTube-Client-Name", "101")
-        .header("X-YouTube-Client-Version", CLIENT_VERSION);
-    if let Some(visitor) = visitor.as_deref() {
-        request = request.header("X-Goog-Visitor-Id", visitor);
-        profile["visitorData"] = Value::String(visitor.to_owned());
-    }
-    request = if let Some(auth_client) = auth {
-        auth_client
-            .sign_player_request(request, PLAYER_ORIGIN)
-            .map_err(|_| NativeSourceError::LoginRequired)?
-    } else {
-        request.header(ORIGIN, PLAYER_ORIGIN)
-    };
-    let player = request
-        .json(&json!({"videoId": video_id, "context": {"client": profile}}))
-        .send()
-        .await
-        .map_err(|error| transport("la consulta del reproductor", error))?;
+    // Signed-in resolution never sends web cookies to VISIONOS (matching `grapedjuice/aeri`).
+    // It rotates Google cookies (throttled), tries WEB_REMIX only for Premium accounts,
+    // and rescues non-Premium accounts with TVHTML5 (Cobalt -> Samsung) using the session
+    // visitorData. Errors are surfaced directly without masking behind VISIONOS.
     if let Some(auth_client) = auth {
-        auth_client.rotate_cookies(player.headers());
+        if matches!(
+            auth_client.rotate_cookies_endpoint(&base_client, false).await,
+            Err(crate::AuthenticatedError::Rejected)
+        ) {
+            return Err(NativeSourceError::LoginRequired);
+        }
+        let mut last_err: Option<NativeSourceError> = None;
+
+        if !is_client_refused(video_id, ClientKind::WebMusic)
+            && crate::web_music_stream::has_premium(&base_client, auth_client).await
+        {
+            match crate::web_music_stream::resolve_stream(
+                &base_client,
+                auth_client,
+                video_id,
+                quality,
+                preferred_codec,
+                max_length,
+            )
+            .await
+            {
+                Ok(s) => {
+                    let format = AacSource {
+                        url: s.url,
+                        length: s.length,
+                        codec: s.codec,
+                        itag: None,
+                        bitrate_bps: s.bitrate_bps,
+                        sample_rate: None,
+                        duration: s.duration,
+                        loudness_db: s.loudness_db,
+                    };
+                    put_cached_stream(
+                        video_id,
+                        quality,
+                        preferred_codec,
+                        scope,
+                        format.clone(),
+                        None,
+                    )
+                    .await;
+                    crate::android_diag(&format!(
+                        "resolved vid={video_id} client=WEB_REMIX codec={:?} br={:?} len={} dur={:?}",
+                        format.codec, format.bitrate_bps, format.length, format.duration
+                    ));
+                    return Ok((base_client, format));
+                }
+                Err(web_err) => {
+                    if !is_transient_network_error(&web_err)
+                        && !matches!(web_err, NativeSourceError::NoAac)
+                    {
+                        note_client_refusal(video_id, ClientKind::WebMusic);
+                    }
+                    last_err = Some(web_err);
+                }
+            }
+        }
+
+        let tv_refused = is_client_refused(video_id, ClientKind::TvHtml5);
+        let tv_resting = is_tv_resting();
+        if !tv_refused && !tv_resting {
+            let tv_visitor = match auth_client.ensure_visitor_data(&base_client).await {
+                Some(v) => Some(v),
+                None => VISITOR
+                    .get_or_fetch(fetch_visitor_best_effort(&base_client, HOME))
+                    .await
+                    .ok()
+                    .flatten(),
+            };
+            let asked_at = Instant::now();
+            match crate::tv_stream::resolve_stream(
+                &base_client,
+                auth_client,
+                video_id,
+                tv_visitor.as_deref(),
+                quality,
+                preferred_codec,
+                max_length,
+            )
+            .await
+            {
+                Ok(s) => {
+                    note_tv_worked(asked_at);
+                    let format = AacSource {
+                        url: s.url,
+                        length: s.length,
+                        codec: s.codec,
+                        itag: None,
+                        bitrate_bps: s.bitrate_bps,
+                        sample_rate: None,
+                        duration: s.duration,
+                        loudness_db: s.loudness_db,
+                    };
+                    put_cached_stream(
+                        video_id,
+                        quality,
+                        preferred_codec,
+                        scope,
+                        format.clone(),
+                        None,
+                    )
+                    .await;
+                    crate::android_diag(&format!(
+                        "resolved vid={video_id} client=TVHTML5 codec={:?} br={:?} len={} dur={:?}",
+                        format.codec, format.bitrate_bps, format.length, format.duration
+                    ));
+                    return Ok((base_client, format));
+                }
+                Err(tv_failure) => {
+                    if !is_transient_network_error(&tv_failure.error)
+                        && !matches!(tv_failure.error, NativeSourceError::NoAac)
+                    {
+                        note_client_refusal(video_id, ClientKind::TvHtml5);
+                    }
+                    if tv_failure.turned_away {
+                        note_tv_refused(false, Instant::now());
+                    }
+                    last_err = Some(tv_failure.error);
+                }
+            }
+        } else {
+            crate::android_diag(&format!(
+                "TVHTML5 skipped vid={video_id} refused={tv_refused} resting={tv_resting}"
+            ));
+        }
+
+        return Err(last_err.unwrap_or(NativeSourceError::Unplayable));
     }
-    let metadata = read_metadata(player, "la lectura de la respuesta del reproductor").await?;
-    let player =
-        serde_json::from_slice(&metadata).map_err(|_| NativeSourceError::InvalidPlayerResponse)?;
+
+    // Anonymous path: VISIONOS (always without web cookies), IPv6 retry, fresh visitor retry.
+    let (client, player, visitor) = ask_visionos_player(&base_client, video_id, "stream").await?;
     let primary_result = if cfg!(target_os = "android") {
         android_stream_format(&player, quality, preferred_codec, max_length)
     } else {
@@ -1153,11 +1518,18 @@ async fn resolve_format_with_limit(
     let format = match primary_result {
         Ok(format) => format,
         Err(err @ (NativeSourceError::Unplayable | NativeSourceError::NoAac))
-            if auth.is_none()
-                && preferred_codec != Some(AudioCodec::Opus)
+            if preferred_codec != Some(AudioCodec::Opus)
                 && !is_client_refused(video_id, ClientKind::IosProducer) =>
         {
-            match resolve_ios_producer_format(&client, video_id, visitor.as_deref(), quality, max_length).await {
+            match resolve_ios_producer_format(
+                &client,
+                video_id,
+                visitor.as_deref(),
+                quality,
+                max_length,
+            )
+            .await
+            {
                 Ok(ios_format) => {
                     crate::android_diag(&format!(
                         "resolved IOS_PRODUCER fallback vid={video_id} br={:?} len={}",
@@ -1171,77 +1543,6 @@ async fn resolve_format_with_limit(
                     }
                     return Err(err);
                 }
-            }
-        }
-        Err(err @ (NativeSourceError::LoginRequired | NativeSourceError::Unplayable | NativeSourceError::NoAac))
-            if auth.is_some() =>
-        {
-            let auth_client = auth.expect("checked is_some");
-            let solved = if !is_client_refused(video_id, ClientKind::WebMusic)
-                && crate::web_music_stream::has_premium(&client, auth_client).await
-            {
-                let res = crate::web_music_stream::resolve_stream(
-                    &client,
-                    auth_client,
-                    video_id,
-                    quality,
-                    preferred_codec,
-                    max_length,
-                )
-                .await;
-                if let Err(ref web_err) = res
-                    && !is_transient_network_error(web_err)
-                {
-                    note_client_refusal(video_id, ClientKind::WebMusic);
-                }
-                res
-            } else {
-                Err(NativeSourceError::Unplayable)
-            };
-            let solved = match solved {
-                Ok(s) => Ok(s),
-                Err(_)
-                    if !is_client_refused(video_id, ClientKind::TvHtml5) && !is_tv_resting() =>
-                {
-                    let tv_visitor = VISITOR
-                        .get_or_fetch(fetch_visitor_best_effort(&client, HOME))
-                        .await
-                        .ok()
-                        .flatten();
-                    let res = crate::tv_stream::resolve_stream(
-                        &client,
-                        auth_client,
-                        video_id,
-                        tv_visitor.as_deref(),
-                        quality,
-                        preferred_codec,
-                        max_length,
-                    )
-                    .await;
-                    match &res {
-                        Ok(_) => note_tv_outcome(true),
-                        Err(tv_err) if !is_transient_network_error(tv_err) => {
-                            note_client_refusal(video_id, ClientKind::TvHtml5);
-                            note_tv_outcome(false);
-                        }
-                        Err(_) => {}
-                    }
-                    res
-                }
-                Err(e) => Err(e),
-            };
-            match solved {
-                Ok(s) => AacSource {
-                    url: s.url,
-                    length: s.length,
-                    codec: s.codec,
-                    itag: None,
-                    bitrate_bps: s.bitrate_bps,
-                    sample_rate: None,
-                    duration: s.duration,
-                    loudness_db: s.loudness_db,
-                },
-                Err(_) => return Err(err),
             }
         }
         Err(err) => return Err(err),
@@ -1329,12 +1630,12 @@ async fn fetch_visitor(client: &Client, home: &str) -> Result<Option<String>, Na
         .await
         .map_err(|error| transport("la consulta de la portada", error))?;
     let home = read_metadata(home, "la lectura de la portada").await?;
-    Ok(guest_visitor(
+    Ok(extract_visitor_data(
         std::str::from_utf8(&home).unwrap_or_default(),
     ))
 }
 
-fn guest_visitor(html: &str) -> Option<String> {
+pub(crate) fn extract_visitor_data(html: &str) -> Option<String> {
     html.match_indices("\"VISITOR_DATA\"")
         .find_map(|(index, key)| {
             let value = html[index + key.len()..].trim_start().strip_prefix(':')?;
@@ -2102,5 +2403,71 @@ mod tests {
         assert!(!should_fallback_to_anonymous(&NativeSourceError::Timeout(
             "la consulta del reproductor"
         )));
+    }
+
+    #[test]
+    fn sanitizes_diag_and_redacts_urls() {
+        let noisy = "error\nwith\ttabs https://r1.googlevideo.com/videoplayback?sig=secret done";
+        assert_eq!(sanitize_diag(noisy), "error with tabs done");
+        let long = "a".repeat(220);
+        assert_eq!(sanitize_diag(&long).len(), 160);
+    }
+
+    #[test]
+    fn maps_socket_ip_family() {
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+        assert_eq!(
+            ip_family(Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443))),
+            "V4"
+        );
+        assert_eq!(
+            ip_family(Some(SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 443))),
+            "V6"
+        );
+        assert_eq!(ip_family(None), "?");
+    }
+
+    #[test]
+    fn visionos_body_uses_aeri_locale_and_check_flags() {
+        let body = visionos_body("dQw4w9WgXcQ", Some("vis123"));
+        assert_eq!(body["videoId"], "dQw4w9WgXcQ");
+        assert_eq!(body["contentCheckOk"], true);
+        assert_eq!(body["racyCheckOk"], true);
+        assert_eq!(body["context"]["client"]["clientName"], "VISIONOS");
+        assert_eq!(body["context"]["client"]["hl"], "en");
+        assert_eq!(body["context"]["client"]["gl"], "US");
+        assert_eq!(body["context"]["client"]["visitorData"], "vis123");
+    }
+
+    #[test]
+    fn extracts_visitor_data_safely() {
+        assert_eq!(
+            extract_visitor_data(r#"var x={"VISITOR_DATA":"Cgt123_abc%3D"};"#).as_deref(),
+            Some("Cgt123_abc%3D")
+        );
+        assert_eq!(extract_visitor_data(r#"{"VISITOR_DATA":"has space"}"#), None);
+        assert_eq!(extract_visitor_data(r#"{"VISITOR_DATA":""}"#), None);
+    }
+
+    #[tokio::test]
+    async fn clear_visitor_invalidates_cached_visitor_immediately() {
+        let cache = VisitorCache::default();
+        let first = cache
+            .get_or_fetch(async { Ok(Some("vis_old".to_owned())) })
+            .await
+            .unwrap();
+        assert_eq!(first.as_deref(), Some("vis_old"));
+        let hit = cache
+            .get_or_fetch(async { Ok(Some("vis_new".to_owned())) })
+            .await
+            .unwrap();
+        assert_eq!(hit.as_deref(), Some("vis_old"));
+
+        cache.clear();
+        let refreshed = cache
+            .get_or_fetch(async { Ok(Some("vis_new".to_owned())) })
+            .await
+            .unwrap();
+        assert_eq!(refreshed.as_deref(), Some("vis_new"));
     }
 }

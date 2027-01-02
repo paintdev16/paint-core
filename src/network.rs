@@ -99,6 +99,7 @@ struct NetworkState {
     config: NetworkConfig,
     generation: u64,
     cached_client: Option<(u64, Client)>,
+    cached_ipv6_client: Option<(u64, Client)>,
 }
 
 static NETWORK: RwLock<NetworkState> = RwLock::new(NetworkState {
@@ -108,6 +109,7 @@ static NETWORK: RwLock<NetworkState> = RwLock::new(NetworkState {
     },
     generation: 0,
     cached_client: None,
+    cached_ipv6_client: None,
 });
 
 /// Updates the process-wide proxy/DoH settings. The next call to [`shared_client`]
@@ -135,6 +137,7 @@ pub fn reset_clients() {
     let mut state = NETWORK.write().unwrap_or_else(|e| e.into_inner());
     state.generation = state.generation.wrapping_add(1);
     state.cached_client = None;
+    state.cached_ipv6_client = None;
 }
 
 /// Returns the active [`NetworkConfig`].
@@ -160,7 +163,7 @@ pub(crate) fn shared_client(user_agent: &str) -> Result<Client, reqwest::Error> 
         let state = NETWORK.read().unwrap_or_else(|e| e.into_inner());
         (state.config.clone(), state.generation)
     };
-    let client = build_client(user_agent, &config)?;
+    let client = build_client(user_agent, &config, false)?;
     let mut state = NETWORK.write().unwrap_or_else(|e| e.into_inner());
     if state.generation == generation {
         state.cached_client = Some((generation, client.clone()));
@@ -168,7 +171,34 @@ pub(crate) fn shared_client(user_agent: &str) -> Result<Client, reqwest::Error> 
     Ok(client)
 }
 
-fn build_client(user_agent: &str, config: &NetworkConfig) -> Result<Client, reqwest::Error> {
+/// Returns an IPv6-bound HTTP client sharing the active proxy/DoH config for `aeri`-style
+/// IPv4 bot-check / HTTP 403 fallback.
+pub(crate) fn ipv6_client(user_agent: &str) -> Result<Client, reqwest::Error> {
+    {
+        let state = NETWORK.read().unwrap_or_else(|e| e.into_inner());
+        if let Some((generation, client)) = &state.cached_ipv6_client
+            && *generation == state.generation
+        {
+            return Ok(client.clone());
+        }
+    }
+    let (config, generation) = {
+        let state = NETWORK.read().unwrap_or_else(|e| e.into_inner());
+        (state.config.clone(), state.generation)
+    };
+    let client = build_client(user_agent, &config, true)?;
+    let mut state = NETWORK.write().unwrap_or_else(|e| e.into_inner());
+    if state.generation == generation {
+        state.cached_ipv6_client = Some((generation, client.clone()));
+    }
+    Ok(client)
+}
+
+fn build_client(
+    user_agent: &str,
+    config: &NetworkConfig,
+    force_ipv6: bool,
+) -> Result<Client, reqwest::Error> {
     let mut builder = Client::builder()
         .user_agent(user_agent)
         .connect_timeout(Duration::from_secs(8))
@@ -177,6 +207,9 @@ fn build_client(user_agent: &str, config: &NetworkConfig) -> Result<Client, reqw
         .pool_max_idle_per_host(8)
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never());
+    if force_ipv6 {
+        builder = builder.local_address(IpAddr::V6(Ipv6Addr::UNSPECIFIED));
+    }
 
     match &config.proxy {
         ProxyMode::System => {}

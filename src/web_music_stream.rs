@@ -18,7 +18,7 @@ const WEB_MUSIC_VERSION: &str = "1.20260707.12.00";
 const WEB_VERSION: &str = "2.20260708.00.00";
 const PREMIUM_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
 
-static PREMIUM_CACHE: Mutex<Vec<(usize, Instant, bool)>> = Mutex::new(Vec::new());
+static PREMIUM_CACHE: Mutex<Vec<(u64, Instant, bool)>> = Mutex::new(Vec::new());
 
 pub(crate) struct SolvedStream {
     pub url: Url,
@@ -60,12 +60,12 @@ pub(crate) fn extract_external_podcast_feed(resp: &Value) -> Option<(Url, Option
 }
 
 /// Returns whether the signed-in account has YouTube or YouTube Music Premium.
-/// Results are cached per `AuthenticatedClient` instance address for 30 minutes.
+/// Results are cached per unique `AuthenticatedClient` session ID for 30 minutes.
 pub(crate) async fn has_premium(
     client: &Client,
     auth: &crate::AuthenticatedClient,
 ) -> bool {
-    let key = auth as *const crate::AuthenticatedClient as usize;
+    let key = auth.session_uid();
     {
         let mut cache = PREMIUM_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         cache.retain(|(_, expires, _)| Instant::now() < *expires);
@@ -73,8 +73,15 @@ pub(crate) async fn has_premium(
             return *is_premium;
         }
     }
+    let started = Instant::now();
     let (yt, ytm) = tokio::join!(check_youtube_premium(client, auth), check_music_premium(client, auth));
     let is_premium = yt.as_ref().copied().unwrap_or(false) || ytm.as_ref().copied().unwrap_or(false);
+    crate::android_diag(&format!(
+        "has_premium result={is_premium} yt={} ytm={} elapsed={}ms",
+        yt.is_ok(),
+        ytm.is_ok(),
+        started.elapsed().as_millis()
+    ));
     if yt.is_ok() || ytm.is_ok() {
         let mut cache = PREMIUM_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         cache.retain(|(k, _, _)| *k != key);
@@ -205,11 +212,18 @@ pub(crate) async fn resolve_stream(
     preferred_codec: Option<AudioCodec>,
     max_length: usize,
 ) -> Result<SolvedStream, NativeSourceError> {
+    let started = Instant::now();
     let solver = global_solver();
     let player = solver
         .player(client, Script::Web)
         .await
-        .map_err(|_| NativeSourceError::InvalidPlayerResponse)?;
+        .map_err(|err| {
+            crate::android_diag(&format!(
+                "WEB_REMIX vid={video_id} Script::Web prepare failed: {}",
+                crate::native_source::sanitize_diag(&err.to_string())
+            ));
+            NativeSourceError::InvalidPlayerResponse
+        })?;
     let body = json!({
         "context": {
             "client": {"clientName": "WEB_REMIX", "clientVersion": WEB_MUSIC_VERSION, "hl": "en", "gl": "US"}
@@ -237,16 +251,38 @@ pub(crate) async fn resolve_stream(
         .map_err(|_| NativeSourceError::Unplayable)?;
     auth.rotate_cookies(resp.headers());
     if !resp.status().is_success() {
+        crate::android_diag(&format!(
+            "WEB_REMIX vid={video_id} http={} elapsed={}ms",
+            resp.status().as_u16(),
+            started.elapsed().as_millis()
+        ));
         return Err(NativeSourceError::Http(resp.status()));
     }
+    let ip = crate::native_source::ip_family(resp.remote_addr());
     let payload: Value = resp
         .json()
         .await
         .map_err(|_| NativeSourceError::InvalidPlayerResponse)?;
     match payload["playabilityStatus"]["status"].as_str() {
         Some("OK") => {}
-        Some("LOGIN_REQUIRED") => return Err(NativeSourceError::LoginRequired),
-        Some(_) => return Err(NativeSourceError::Unplayable),
+        Some("LOGIN_REQUIRED") => {
+            let reason = payload["playabilityStatus"]["reason"].as_str().unwrap_or("");
+            crate::android_diag(&format!(
+                "WEB_REMIX vid={video_id} status=LOGIN_REQUIRED reason=\"{}\" ip={ip} elapsed={}ms",
+                crate::native_source::sanitize_diag(reason),
+                started.elapsed().as_millis()
+            ));
+            return Err(NativeSourceError::LoginRequired);
+        }
+        Some(other) => {
+            let reason = payload["playabilityStatus"]["reason"].as_str().unwrap_or("");
+            crate::android_diag(&format!(
+                "WEB_REMIX vid={video_id} status={other} reason=\"{}\" ip={ip} elapsed={}ms",
+                crate::native_source::sanitize_diag(reason),
+                started.elapsed().as_millis()
+            ));
+            return Err(NativeSourceError::Unplayable);
+        }
         None => return Err(NativeSourceError::InvalidPlayerResponse),
     }
     let formats = payload["streamingData"]["adaptiveFormats"]

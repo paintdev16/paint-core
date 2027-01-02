@@ -402,6 +402,8 @@ impl AndroidSdk {
             .speed_dial_cache
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = SpeedDialPoolCache::default();
+        let cache_id = client.cache_id().to_owned();
+        let active_page_id = client.page_id().map(str::to_owned);
         *self.auth.lock().unwrap_or_else(PoisonError::into_inner) = Some(ActiveAccount {
             client: Arc::clone(&client),
             account_id: account_id.clone(),
@@ -414,12 +416,26 @@ impl AndroidSdk {
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
         {
-            dm.set_authenticated_client(Some(client));
+            dm.set_authenticated_client(Some(Arc::clone(&client)));
+        }
+        #[cfg(feature = "native-youtube")]
+        {
+            // Proactive RotateCookies in the background right after session activation,
+            // matching `grapedjuice/aeri`.
+            let rotate_client = Arc::clone(&client);
+            self.runtime.spawn(async move {
+                if let Ok(http) = crate::native_source::http_client().await {
+                    let _ = rotate_client.rotate_cookies_endpoint(&http, false).await;
+                }
+            });
         }
         Ok(json!({
             "status": "authenticated",
             "accountId": account_id,
             "expiresAtEpochMs": expires_at_epoch_ms,
+            "pageId": active_page_id,
+            "cacheId": cache_id,
+            "userId": Value::Null,
         }))
     }
 
@@ -444,6 +460,9 @@ impl AndroidSdk {
         {
             dm.set_authenticated_client(None);
         }
+        crate::network::reset_clients();
+        #[cfg(feature = "native-youtube")]
+        crate::native_source::reset_session_state();
     }
 
     fn sync_player_auth(&self, client: Option<Arc<AuthenticatedClient>>) {
@@ -526,16 +545,25 @@ impl AndroidSdk {
                 "status": "authenticated",
                 "accountId": active.as_ref().map(|a| a.account_id.as_str()),
                 "expiresAtEpochMs": active.as_ref().map(|a| a.expires_at_epoch_ms),
+                "pageId": active.as_ref().and_then(|a| a.client.page_id()),
+                "cacheId": active.as_ref().map(|a| a.client.cache_id()),
+                "userId": active.as_ref().and_then(|a| a.client.user_id()),
             }),
             SessionStatus::Expired => json!({
                 "status": "expired",
                 "accountId": active.as_ref().map(|a| a.account_id.as_str()),
                 "expiresAtEpochMs": active.as_ref().map(|a| a.expires_at_epoch_ms),
+                "pageId": active.as_ref().and_then(|a| a.client.page_id()),
+                "cacheId": active.as_ref().map(|a| a.client.cache_id()),
+                "userId": active.as_ref().and_then(|a| a.client.user_id()),
             }),
             SessionStatus::Anonymous => json!({
                 "status": "anonymous",
                 "accountId": Value::Null,
                 "expiresAtEpochMs": Value::Null,
+                "pageId": Value::Null,
+                "cacheId": Value::Null,
+                "userId": Value::Null,
             }),
         }
     }
@@ -593,7 +621,7 @@ impl AndroidSdk {
                     ..Default::default()
                 };
             }
-            let fresh = cache.sources_expires_at.is_some_and(|exp| now < exp);
+            let fresh = !force_refresh && cache.sources_expires_at.is_some_and(|exp| now < exp);
             (
                 fresh,
                 cache.history_tracks.clone(),
@@ -606,15 +634,21 @@ impl AndroidSdk {
             )
         };
 
+        let mut hist_status: String = if sources_fresh {
+            "cached".to_owned()
+        } else {
+            "skipped".to_owned()
+        };
+
         if !sources_fresh {
             let public_client = Arc::clone(&self.client);
             let auth_client = Arc::clone(auth);
             let fetched = self.runtime.block_on(async move {
                 let (hist_res, pl_res, fav_res) = tokio::join!(
-                    tokio::time::timeout(Duration::from_secs(4), auth_client.history_page(None)),
-                    tokio::time::timeout(Duration::from_secs(4), auth_client.saved_playlists()),
+                    tokio::time::timeout(Duration::from_secs(8), auth_client.history_page(None)),
+                    tokio::time::timeout(Duration::from_secs(6), auth_client.saved_playlists()),
                     tokio::time::timeout(
-                        Duration::from_secs(3),
+                        Duration::from_secs(6),
                         auth_client.favorite_tracks_page(None)
                     ),
                 );
@@ -648,14 +682,23 @@ impl AndroidSdk {
                 }
 
                 let mut next_history_cursor = None;
-                if let Ok(Ok(page)) = hist_res {
-                    next_history_cursor = page.continuation;
-                    push_history(page.entries, &mut seen_tracks, &mut tracks, &mut events);
-                }
+                let (h_ok, h_status) = match hist_res {
+                    Ok(Ok(page)) => {
+                        let count = page.entries.len();
+                        next_history_cursor = page.continuation;
+                        push_history(page.entries, &mut seen_tracks, &mut tracks, &mut events);
+                        (true, format!("ok({count})"))
+                    }
+                    Ok(Err(err)) => {
+                        let (code, _) = map_auth_error(err);
+                        (false, format!("err({code})"))
+                    }
+                    Err(_) => (false, "timeout".to_owned()),
+                };
                 if tracks.len() < 20
                     && let Some(cursor) = next_history_cursor.filter(|c| !c.trim().is_empty())
                     && let Ok(Ok(page2)) = tokio::time::timeout(
-                        Duration::from_secs(3),
+                        Duration::from_secs(6),
                         auth_client.history_page(Some(&cursor)),
                     )
                     .await
@@ -727,7 +770,7 @@ impl AndroidSdk {
                     let id = video_id.cloned();
                     async move {
                         let id = id?;
-                        tokio::time::timeout(Duration::from_secs(3), client.radio(&id))
+                        tokio::time::timeout(Duration::from_secs(4), client.radio(&id))
                             .await
                             .ok()?
                             .ok()
@@ -749,7 +792,7 @@ impl AndroidSdk {
                     }
                 }
 
-                (tracks, events, cols, related)
+                (tracks, events, cols, related, h_ok, h_status)
             });
 
             if !fetched.0.is_empty() {
@@ -762,6 +805,8 @@ impl AndroidSdk {
             if !fetched.3.is_empty() {
                 related_tracks = fetched.3;
             }
+            let hist_ok = fetched.4;
+            hist_status = fetched.5;
 
             let mut cache = self
                 .speed_dial_cache
@@ -772,14 +817,24 @@ impl AndroidSdk {
                 cache.history_events = history_events.clone();
                 cache.collections = collections.clone();
                 cache.related_tracks = related_tracks.clone();
-                let ttl = if history_tracks.is_empty() {
-                    Duration::from_secs(120)
+                // Do not cache transient history errors/timeouts so the next Home load retries.
+                cache.sources_expires_at = if !history_tracks.is_empty() {
+                    Some(std::time::Instant::now() + Duration::from_secs(15 * 60))
+                } else if hist_ok {
+                    Some(std::time::Instant::now() + Duration::from_secs(120))
                 } else {
-                    Duration::from_secs(15 * 60)
+                    None
                 };
-                cache.sources_expires_at = Some(std::time::Instant::now() + ttl);
             }
         }
+
+        crate::android_diag(&format!(
+            "speed_dial sources fresh={sources_fresh} force={force_refresh} hist={hist_status} hist_n={} cols_n={} related_n={} pinned_n={}",
+            history_tracks.len(),
+            collections.len(),
+            related_tracks.len(),
+            pinned_ids.len()
+        ));
 
         if history_tracks.is_empty() && history_events.is_empty() {
             return None;
@@ -844,6 +899,10 @@ impl AndroidSdk {
             }
             cache.previous_ids = new_ids;
         }
+        crate::android_diag(&format!(
+            "speed_dial built items={} seed={effective_seed}",
+            section.items.len()
+        ));
         Some(section)
     }
 }
@@ -3036,6 +3095,235 @@ pub unsafe extern "system" fn Java_com_paintcore_NativeBridge_nativeSessionStatu
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_com_paintcore_NativeBridge_nativeSetSessionVisitorData(
+    env: *mut JniEnv,
+    _class: JClass,
+    handle: JLong,
+    visitor_data: JString,
+) -> JString {
+    let json = catch_json(|| {
+        let Some(sdk) = guard_handle(handle) else {
+            return err_json("closed", "handle inválido");
+        };
+        let visitor = if visitor_data.is_null() {
+            None
+        } else {
+            match unsafe { read_jstring(env, visitor_data) } {
+                Ok(v) if !v.trim().is_empty() => Some(v.trim().to_owned()),
+                Ok(_) => None,
+                Err(e) => return err_json("invalid_arg", e),
+            }
+        };
+        #[cfg(feature = "native-youtube")]
+        match sdk.active_auth_client() {
+            Ok(client) => {
+                client.set_visitor_data(visitor);
+                ok_json(json!({ "updated": true }))
+            }
+            Err((code, msg)) => err_json(code, msg),
+        }
+        #[cfg(not(feature = "native-youtube"))]
+        {
+            let _ = visitor;
+            ok_json(json!({ "updated": false }))
+        }
+    });
+    unsafe { write_jstring(env, &json) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_com_paintcore_NativeBridge_nativeRotateCookies(
+    env: *mut JniEnv,
+    _class: JClass,
+    handle: JLong,
+    force: JBoolean,
+) -> JString {
+    let json = catch_json(|| {
+        let Some(sdk) = guard_handle(handle) else {
+            return err_json("closed", "handle inválido");
+        };
+        #[cfg(feature = "native-youtube")]
+        {
+            let auth = match sdk.active_auth_client() {
+                Ok(client) => client,
+                Err((code, msg)) => return err_json(code, msg),
+            };
+            let res = sdk.runtime.block_on(async move {
+                let http = crate::native_source::http_client()
+                    .await
+                    .map_err(|_| AuthenticatedError::InvalidCredential)?;
+                auth.rotate_cookies_endpoint(&http, force != 0).await
+            });
+            match res {
+                Ok(rotated) => ok_json(json!({ "rotated": rotated })),
+                Err(err) => {
+                    let (code, msg) = map_auth_error(err);
+                    err_json(code, msg)
+                }
+            }
+        }
+        #[cfg(not(feature = "native-youtube"))]
+        {
+            let _ = (sdk, force);
+            ok_json(json!({ "rotated": false }))
+        }
+    });
+    unsafe { write_jstring(env, &json) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_com_paintcore_NativeBridge_nativeAccountChannels(
+    env: *mut JniEnv,
+    _class: JClass,
+    handle: JLong,
+) -> JString {
+    let json = catch_json(|| {
+        let Some(sdk) = guard_handle(handle) else {
+            return err_json("closed", "handle inválido");
+        };
+        let auth = match sdk.active_auth_client() {
+            Ok(client) => client,
+            Err((code, msg)) => return err_json(code, msg),
+        };
+        match sdk.runtime.block_on(auth.account_channels()) {
+            Ok((user_id, channels)) => {
+                let current_page_id = auth.page_id().map(str::to_owned);
+                let items: Vec<Value> = channels
+                    .into_iter()
+                    .map(|ch| {
+                        json!({
+                            "name": ch.name,
+                            "handle": ch.handle,
+                            "hasChannel": ch.has_channel,
+                            "pageId": ch.page_id,
+                            "photoUrl": ch.photo_url,
+                        })
+                    })
+                    .collect();
+                ok_json(json!({
+                    "userId": user_id,
+                    "currentPageId": current_page_id,
+                    "cacheId": auth.cache_id(),
+                    "channels": items,
+                }))
+            }
+            Err(err) => {
+                let (code, msg) = map_auth_error(err);
+                err_json(code, msg)
+            }
+        }
+    });
+    unsafe { write_jstring(env, &json) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_com_paintcore_NativeBridge_nativeAccountProfile(
+    env: *mut JniEnv,
+    _class: JClass,
+    handle: JLong,
+) -> JString {
+    let json = catch_json(|| {
+        let Some(sdk) = guard_handle(handle) else {
+            return err_json("closed", "handle inválido");
+        };
+        let auth = match sdk.active_auth_client() {
+            Ok(client) => client,
+            Err((code, msg)) => return err_json(code, msg),
+        };
+        match sdk.runtime.block_on(auth.account_profile()) {
+            Ok(profile) => {
+                crate::android_diag(&format!(
+                    "account_profile name={} handle={} photo={} email={}",
+                    profile.name.is_some(),
+                    profile.handle.is_some(),
+                    profile.photo_url.is_some(),
+                    profile.email.is_some(),
+                ));
+                ok_json(json!({
+                    "name": profile.name,
+                    "handle": profile.handle,
+                    "photoUrl": profile.photo_url,
+                    "email": profile.email,
+                }))
+            }
+            Err(err) => {
+                let (code, msg) = map_auth_error(err);
+                err_json(code, msg)
+            }
+        }
+    });
+    unsafe { write_jstring(env, &json) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_com_paintcore_NativeBridge_nativeSwitchChannel(
+    env: *mut JniEnv,
+    _class: JClass,
+    handle: JLong,
+    page_id: JString,
+) -> JString {
+    let json = catch_json(|| {
+        let Some(sdk) = guard_handle(handle) else {
+            return err_json("closed", "handle inválido");
+        };
+        let next_page_id = if page_id.is_null() {
+            None
+        } else {
+            match unsafe { read_jstring(env, page_id) } {
+                Ok(v) if !v.trim().is_empty() => Some(v.trim().to_owned()),
+                Ok(_) => None,
+                Err(e) => return err_json("invalid_arg", e),
+            }
+        };
+        let (current, account_id, expires_at_epoch_ms) = {
+            let sessions = sdk.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Err(err) = sessions.lease() {
+                let (code, msg) = map_session_error(err);
+                return err_json(code, msg);
+            }
+            let active = sdk.auth.lock().unwrap_or_else(PoisonError::into_inner);
+            let Some(account) = active.as_ref() else {
+                return err_json("session_anonymous", "la operación requiere una sesión activa");
+            };
+            (
+                Arc::clone(&account.client),
+                account.account_id.clone(),
+                account.expires_at_epoch_ms,
+            )
+        };
+        let switched = match current.on_channel(next_page_id.as_deref()) {
+            Ok(client) => Arc::new(client),
+            Err(err) => {
+                let (code, msg) = map_auth_error(err);
+                return err_json(code, msg);
+            }
+        };
+        sdk.cursors.clear();
+        sdk.home_cache.clear();
+        *sdk
+            .speed_dial_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = SpeedDialPoolCache::default();
+        *sdk.auth.lock().unwrap_or_else(PoisonError::into_inner) = Some(ActiveAccount {
+            client: Arc::clone(&switched),
+            account_id,
+            expires_at_epoch_ms,
+        });
+        sdk.sync_player_auth(Some(Arc::clone(&switched)));
+        if let Some(dm) = sdk
+            .download_manager
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+        {
+            dm.set_authenticated_client(Some(switched));
+        }
+        ok_json(sdk.session_status())
+    });
+    unsafe { write_jstring(env, &json) }
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "system" fn Java_com_paintcore_NativeBridge_nativeAuthenticatedHomeFeed(
     env: *mut JniEnv,
     _class: JClass,
@@ -3108,12 +3396,13 @@ pub unsafe extern "system" fn Java_com_paintcore_NativeBridge_nativeAuthenticate
         let now = std::time::Instant::now();
         let compose = |base: &crate::HomeFeedPage| {
             let shown = sdk.home_cache.recently_shown_section_ids();
-            let local_sections = if params_str.is_none()
-                && !base
-                    .sections
-                    .iter()
-                    .any(|s| s.kind == crate::HomeSectionKind::SpeedDial)
-            {
+            let official_sd_items = base
+                .sections
+                .iter()
+                .find(|s| s.kind == crate::HomeSectionKind::SpeedDial)
+                .map(|s| s.items.len())
+                .unwrap_or(0);
+            let local_sections = if params_str.is_none() && official_sd_items == 0 {
                 sdk.build_local_speed_dial_section(
                     &auth,
                     &account_id,
@@ -3125,7 +3414,25 @@ pub unsafe extern "system" fn Java_com_paintcore_NativeBridge_nativeAuthenticate
             } else {
                 Vec::new()
             };
-            crate::home_feed::compose_home_feed(base, local_sections, &shown, &rotation)
+            let composed =
+                crate::home_feed::compose_home_feed(base, local_sections, &shown, &rotation);
+            let composed_sd_items = composed
+                .sections
+                .iter()
+                .find(|s| s.kind == crate::HomeSectionKind::SpeedDial)
+                .map(|s| s.items.len())
+                .unwrap_or(0);
+            crate::android_diag(&format!(
+                "home_feed all={} mode={:?} force={} base_n={} official_sd={} composed_n={} composed_sd={}",
+                params_str.is_none(),
+                composition_mode,
+                force_refresh != 0,
+                base.sections.len(),
+                official_sd_items,
+                composed.sections.len(),
+                composed_sd_items
+            ));
+            composed
         };
 
         if force_refresh == 0

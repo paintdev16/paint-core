@@ -79,16 +79,72 @@ pub enum AuthenticatedError {
     UploadRejected,
 }
 
+/// Profile metadata for the active Google account or brand channel returned by
+/// `account/account_menu` (`activeAccountHeaderRenderer`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountProfile {
+    pub name: Option<String>,
+    pub handle: Option<String>,
+    pub photo_url: Option<String>,
+    pub email: Option<String>,
+}
+
+/// A Google account or brand channel returned by `account/accounts_list`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountChannel {
+    pub name: String,
+    pub handle: Option<String>,
+    pub has_channel: bool,
+    pub page_id: Option<String>,
+    pub photo_url: Option<String>,
+}
+
+fn generate_cache_id() -> String {
+    let mut bytes = [0u8; 16];
+    let rng = ring::rand::SystemRandom::new();
+    if ring::rand::SecureRandom::fill(&rng, &mut bytes).is_err() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let seq = NEXT_CACHE_ID_FALLBACK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        bytes[..8].copy_from_slice(&nanos.to_le_bytes()[..8]);
+        bytes[8..].copy_from_slice(&seq.to_le_bytes());
+    }
+    let mut hex = String::with_capacity(32);
+    for b in bytes {
+        write!(hex, "{b:02x}").expect("writing to String cannot fail");
+    }
+    hex
+}
+
+static NEXT_CACHE_ID_FALLBACK: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+#[cfg(feature = "native-youtube")]
+static NEXT_SESSION_UID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 /// YouTube Music requests bound to one revocable account activation.
 pub struct AuthenticatedClient {
     client: Client,
     session: SessionLease,
     #[cfg(feature = "native-youtube")]
     stream_cache_owner: std::sync::Arc<()>,
+    #[cfg(feature = "native-youtube")]
+    session_uid: u64,
+    #[cfg(feature = "native-youtube")]
+    visitor_data: Mutex<Option<String>>,
+    #[cfg(feature = "native-youtube")]
+    last_cookie_rotation: Mutex<Option<std::time::Instant>>,
+    #[cfg(feature = "native-youtube")]
+    rotation_in_flight: std::sync::atomic::AtomicBool,
     cookie: Mutex<HeaderValue>,
     cookie_dirty: std::sync::atomic::AtomicBool,
     session_index: HeaderValue,
     page_id: Option<HeaderValue>,
+    page_id_raw: Option<String>,
+    cache_id: String,
+    user_id: Mutex<Option<String>>,
 }
 
 impl Client {
@@ -142,19 +198,9 @@ impl AuthenticatedClient {
             return Err(AuthenticatedError::InvalidCredential);
         }
         cookie.set_sensitive(true);
+        let page_id_raw = page_id.map(str::to_owned);
         let page_id = page_id
-            .map(|id| {
-                if id.is_empty()
-                    || !id.bytes().all(|byte| {
-                        byte.is_ascii_digit()
-                            || byte.is_ascii_alphabetic()
-                            || matches!(byte, b'-' | b'_')
-                    })
-                {
-                    return Err(AuthenticatedError::InvalidCredential);
-                }
-                HeaderValue::from_str(id).map_err(|_| AuthenticatedError::InvalidCredential)
-            })
+            .map(validate_page_id_header)
             .transpose()?;
         Ok(Self {
             client: Client {
@@ -168,11 +214,130 @@ impl AuthenticatedClient {
             session,
             #[cfg(feature = "native-youtube")]
             stream_cache_owner: std::sync::Arc::new(()),
+            #[cfg(feature = "native-youtube")]
+            session_uid: NEXT_SESSION_UID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            #[cfg(feature = "native-youtube")]
+            visitor_data: Mutex::new(client.context.visitor_data.clone()),
+            #[cfg(feature = "native-youtube")]
+            last_cookie_rotation: Mutex::new(None),
+            #[cfg(feature = "native-youtube")]
+            rotation_in_flight: std::sync::atomic::AtomicBool::new(false),
             cookie: Mutex::new(cookie),
             cookie_dirty: std::sync::atomic::AtomicBool::new(false),
             session_index: HeaderValue::from(session_index),
             page_id,
+            page_id_raw,
+            cache_id: generate_cache_id(),
+            user_id: Mutex::new(None),
         })
+    }
+
+    pub(crate) fn cache_id(&self) -> &str {
+        &self.cache_id
+    }
+
+    pub(crate) fn page_id(&self) -> Option<&str> {
+        self.page_id_raw.as_deref()
+    }
+
+    pub(crate) fn user_id(&self) -> Option<String> {
+        self.user_id
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    #[cfg(feature = "native-youtube")]
+    pub(crate) fn set_visitor_data(&self, visitor_data: Option<String>) {
+        let clean = visitor_data.filter(|v| {
+            !v.is_empty() && v.len() <= 4096 && v.bytes().all(|b| b.is_ascii_graphic())
+        });
+        *self
+            .visitor_data
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = clean;
+    }
+
+    #[cfg(feature = "native-youtube")]
+    pub(crate) fn visitor_data(&self) -> Option<String> {
+        self.visitor_data
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Returns a handle for the same sign-in acting as another channel (`None`: account's own),
+    /// matching `grapedjuice/aeri`'s `Session::on_channel`.
+    pub(crate) fn on_channel(&self, page_id: Option<&str>) -> Result<Self, AuthenticatedError> {
+        self.session.validate()?;
+        let page_id_raw = page_id.map(str::to_owned);
+        let page_id_header = page_id.map(validate_page_id_header).transpose()?;
+        let cookie = self
+            .cookie
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let dirty = self.cookie_dirty.load(std::sync::atomic::Ordering::Acquire);
+        let user_id = self.user_id();
+        #[cfg(feature = "native-youtube")]
+        let visitor_data = self.visitor_data();
+        #[cfg(feature = "native-youtube")]
+        let last_rotation = *self
+            .last_cookie_rotation
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        Ok(Self {
+            client: Client {
+                http: self.client.http.clone(),
+                base_url: self.client.base_url.clone(),
+                context: self.client.context.clone(),
+                remote: true,
+                catalog_cache: None,
+                metrics: Default::default(),
+            },
+            session: self.session.clone(),
+            #[cfg(feature = "native-youtube")]
+            stream_cache_owner: std::sync::Arc::new(()),
+            #[cfg(feature = "native-youtube")]
+            session_uid: NEXT_SESSION_UID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            #[cfg(feature = "native-youtube")]
+            visitor_data: Mutex::new(visitor_data),
+            #[cfg(feature = "native-youtube")]
+            last_cookie_rotation: Mutex::new(last_rotation),
+            #[cfg(feature = "native-youtube")]
+            rotation_in_flight: std::sync::atomic::AtomicBool::new(false),
+            cookie: Mutex::new(cookie),
+            cookie_dirty: std::sync::atomic::AtomicBool::new(dirty),
+            session_index: self.session_index.clone(),
+            page_id: page_id_header,
+            page_id_raw,
+            cache_id: self.cache_id.clone(),
+            user_id: Mutex::new(user_id),
+        })
+    }
+
+    /// Lists the Google account's own channel and its brand channels via
+    /// `account/accounts_list`, called **without** `X-Goog-PageId` so a broken brand
+    /// channel can never hide the switcher (matching `grapedjuice/aeri`).
+    pub async fn account_channels(
+        &self,
+    ) -> Result<(Option<String>, Vec<AccountChannel>), AuthenticatedError> {
+        let request = self
+            .client
+            .music_request("/youtubei/v1/account/accounts_list", json!({}), &[]);
+        let (body, _) = self
+            .send_authenticated_request_with_scope(
+                request,
+                UnauthorizedPolicy::ExpireSession,
+                false,
+            )
+            .await?;
+        let value = self.authenticated_json(&body, UnauthorizedPolicy::ExpireSession)?;
+        let (user_id, channels) = parse_account_channels(&value);
+        if let Some(ref uid) = user_id {
+            *self.user_id.lock().unwrap_or_else(PoisonError::into_inner) = Some(uid.clone());
+        }
+        Ok((user_id, channels))
     }
 
     /// Opens a private or public playlist (including personalized mixes such as
@@ -310,6 +475,18 @@ impl AuthenticatedClient {
     pub async fn account_menu(&self) -> Result<Value, AuthenticatedError> {
         self.post("/youtubei/v1/account/account_menu", json!({}))
             .await
+    }
+
+    /// Reads the active account/channel name, handle, highest-res photo URL, and optional
+    /// email from `account/account_menu` (`activeAccountHeaderRenderer`), matching `grapedjuice/aeri`.
+    pub async fn account_profile(&self) -> Result<AccountProfile, AuthenticatedError> {
+        let menu = self.account_menu().await?;
+        Ok(parse_account_profile(&menu).unwrap_or(AccountProfile {
+            name: None,
+            handle: None,
+            photo_url: None,
+            email: None,
+        }))
     }
 
     /// Loads the authenticated home, including every continuation page.
@@ -1036,6 +1213,14 @@ impl AuthenticatedClient {
         &self,
         request: RequestBuilder,
     ) -> Result<RequestBuilder, AuthenticatedError> {
+        self.authenticate_request_with_scope(request, true)
+    }
+
+    fn authenticate_request_with_scope(
+        &self,
+        request: RequestBuilder,
+        include_page_id: bool,
+    ) -> Result<RequestBuilder, AuthenticatedError> {
         self.session.validate()?;
         let cookie = self
             .cookie
@@ -1047,7 +1232,13 @@ impl AuthenticatedClient {
             .header(COOKIE, cookie.clone())
             .header(AUTHORIZATION, self.authorization(&cookie)?)
             .header("X-Goog-AuthUser", self.session_index.clone());
-        if let Some(page_id) = &self.page_id {
+        #[cfg(feature = "native-youtube")]
+        if let Some(visitor) = self.visitor_data() {
+            request = request.header("X-Goog-Visitor-Id", visitor);
+        }
+        if include_page_id
+            && let Some(page_id) = &self.page_id
+        {
             request = request.header("X-Goog-PageId", page_id.clone());
         }
         Ok(request)
@@ -1058,7 +1249,17 @@ impl AuthenticatedClient {
         request: RequestBuilder,
         unauthorized_policy: UnauthorizedPolicy,
     ) -> Result<(Vec<u8>, HeaderMap), AuthenticatedError> {
-        let request = self.authenticate_request(request)?;
+        self.send_authenticated_request_with_scope(request, unauthorized_policy, true)
+            .await
+    }
+
+    async fn send_authenticated_request_with_scope(
+        &self,
+        request: RequestBuilder,
+        unauthorized_policy: UnauthorizedPolicy,
+        include_page_id: bool,
+    ) -> Result<(Vec<u8>, HeaderMap), AuthenticatedError> {
+        let request = self.authenticate_request_with_scope(request, include_page_id)?;
         // Use the shared status mappings and response size limit, without a catalog cache.
         let response = self
             .client
@@ -1075,7 +1276,7 @@ impl AuthenticatedClient {
             }
             Err(error) => return Err(Error::from(error).into()),
         };
-        self.rotate_cookies(&headers);
+        let _ = self.rotate_cookies(&headers);
         Ok((body, headers))
     }
 
@@ -1109,6 +1310,139 @@ impl AuthenticatedClient {
             std::sync::Arc::downgrade(&self.stream_cache_owner),
             self.session.clone(),
         ))
+    }
+
+    #[cfg(feature = "native-youtube")]
+    pub(crate) fn session_uid(&self) -> u64 {
+        self.session_uid
+    }
+
+    #[cfg(feature = "native-youtube")]
+    pub(crate) async fn ensure_visitor_data(&self, http: &reqwest::Client) -> Option<String> {
+        if let Some(existing) = self
+            .visitor_data
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+        {
+            return Some(existing);
+        }
+        let cookie = self
+            .cookie
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let req = http
+            .get(format!("{MUSIC_ORIGIN}/"))
+            .header(COOKIE, cookie)
+            .timeout(std::time::Duration::from_secs(3));
+        let resp = req.send().await.ok()?;
+        self.rotate_cookies(resp.headers());
+        let html = resp.text().await.ok()?;
+        let visitor = crate::native_source::extract_visitor_data(&html)?;
+        *self
+            .visitor_data
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(visitor.clone());
+        Some(visitor)
+    }
+
+    /// Calls `https://accounts.youtube.com/RotateCookies` at most once every 10 minutes
+    /// (unless `force` is `true`), matching `grapedjuice/aeri`:
+    /// - Marks `last_cookie_rotation` only AFTER a completed HTTP response so cancelled
+    ///   calls never silence rotation for 10 minutes.
+    /// - Marks the session expired and returns `Err(AuthenticatedError::Rejected)` on 401.
+    #[cfg(feature = "native-youtube")]
+    pub(crate) async fn rotate_cookies_endpoint(
+        &self,
+        http: &reqwest::Client,
+        force: bool,
+    ) -> Result<bool, AuthenticatedError> {
+        const ACCOUNTS: &str = "https://accounts.youtube.com";
+        const ROTATE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+        const ROTATE_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36";
+
+        struct InFlightGuard<'a>(&'a std::sync::atomic::AtomicBool);
+        impl Drop for InFlightGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, std::sync::atomic::Ordering::Release);
+            }
+        }
+
+        self.session.validate()?;
+        if !force {
+            let last = self
+                .last_cookie_rotation
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(prev) = *last
+                && prev.elapsed() < ROTATE_INTERVAL
+            {
+                return Ok(false);
+            }
+        }
+        if self
+            .rotation_in_flight
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .is_err()
+        {
+            return Ok(false);
+        }
+        let _guard = InFlightGuard(&self.rotation_in_flight);
+
+        let cookie = self
+            .cookie
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let resp = http
+            .post(format!("{ACCOUNTS}/RotateCookies"))
+            .header(reqwest::header::USER_AGENT, ROTATE_UA)
+            .header(reqwest::header::ORIGIN, ACCOUNTS)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .header(COOKIE, cookie)
+            .body(r#"[000,"-0000000000000000000"]"#)
+            .timeout(std::time::Duration::from_secs(15))
+            .send()
+            .await;
+        self.session.validate()?;
+        match resp {
+            Ok(r) => {
+                let status = r.status();
+                if status == reqwest::StatusCode::UNAUTHORIZED {
+                    self.session.mark_expired();
+                    crate::android_diag("RotateCookies status=401 session_revoked=true");
+                    return Err(AuthenticatedError::Rejected);
+                }
+                if status.is_success() {
+                    let changed = self.rotate_cookies(r.headers());
+                    *self
+                        .last_cookie_rotation
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner) = Some(std::time::Instant::now());
+                    crate::android_diag(&format!(
+                        "RotateCookies status={} changed={changed}",
+                        status.as_u16()
+                    ));
+                    Ok(changed)
+                } else {
+                    crate::android_diag(&format!(
+                        "RotateCookies status={} changed=false",
+                        status.as_u16()
+                    ));
+                    Ok(false)
+                }
+            }
+            Err(_) => {
+                crate::android_diag("RotateCookies transport error");
+                Ok(false)
+            }
+        }
     }
 
     #[cfg(feature = "native-youtube")]
@@ -1176,7 +1510,13 @@ impl AuthenticatedClient {
         Ok(header)
     }
 
-    pub(crate) fn rotate_cookies(&self, headers: &reqwest::header::HeaderMap) {
+    pub(crate) fn rotate_cookies(&self, headers: &reqwest::header::HeaderMap) -> bool {
+        let now_year = 1970
+            + SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs()
+                / 31_556_952;
         let mut current = self.cookie.lock().unwrap_or_else(PoisonError::into_inner);
         let mut cookies: Vec<(String, String)> = current
             .to_str()
@@ -1191,42 +1531,64 @@ impl AuthenticatedClient {
                 continue;
             };
             let mut parts = set_cookie.split(';');
-            let Some((name, value)) = parts.next().and_then(|pair| pair.trim().split_once('='))
+            let Some((raw_name, raw_value)) =
+                parts.next().and_then(|pair| pair.trim().split_once('='))
             else {
                 continue;
             };
+            let name = raw_name.trim();
+            let value = raw_value.trim();
+            if name.is_empty() || value.is_empty() {
+                continue;
+            }
             let mut domain_allowed = false;
-            let mut path_allowed = false;
-            let mut deleted = false;
+            let mut path_allowed = true;
+            let mut gone = false;
             for attribute in parts.map(str::trim) {
-                if let Some((key, value)) = attribute.split_once('=') {
+                if let Some((key, attr_val)) = attribute.split_once('=') {
                     match key.trim().to_ascii_lowercase().as_str() {
                         "domain" => {
-                            let domain = value.trim().trim_start_matches('.').to_ascii_lowercase();
+                            let domain = attr_val
+                                .trim()
+                                .trim_start_matches('.')
+                                .to_ascii_lowercase();
                             domain_allowed =
                                 domain == "youtube.com" || domain.ends_with(".youtube.com");
                         }
-                        "path" => path_allowed = value.trim() == "/",
+                        "path" => path_allowed = attr_val.trim() == "/",
                         "max-age" => {
-                            deleted = value.trim().parse::<i64>().is_ok_and(|age| age <= 0)
+                            if attr_val.trim().parse::<i64>().is_ok_and(|age| age <= 0) {
+                                gone = true;
+                            }
+                        }
+                        "expires" => {
+                            if attr_val
+                                .split(|c: char| !c.is_ascii_digit())
+                                .find(|t| t.len() == 4)
+                                .and_then(|y| y.parse::<u64>().ok())
+                                .is_some_and(|y| y < now_year)
+                            {
+                                gone = true;
+                            }
                         }
                         _ => {}
                     }
                 }
             }
-            if !domain_allowed || !path_allowed || name.is_empty() {
+            if !domain_allowed || !path_allowed || gone {
                 continue;
             }
-            if let Some(index) = cookies.iter().position(|(existing, _)| existing == name) {
-                if deleted {
-                    cookies.remove(index);
-                } else {
-                    cookies[index].1 = value.to_owned();
+            match cookies.iter_mut().find(|(existing, _)| existing == name) {
+                Some((_, existing_value)) if existing_value == value => {}
+                Some((_, existing_value)) => {
+                    *existing_value = value.to_owned();
+                    changed = true;
                 }
-            } else if !deleted {
-                cookies.push((name.to_owned(), value.to_owned()));
+                None => {
+                    cookies.push((name.to_owned(), value.to_owned()));
+                    changed = true;
+                }
             }
-            changed = true;
         }
         if changed {
             let serialized = cookies
@@ -1239,8 +1601,11 @@ impl AuthenticatedClient {
                 *current = updated;
                 self.cookie_dirty
                     .store(true, std::sync::atomic::Ordering::Release);
+            } else {
+                return false;
             }
         }
+        changed
     }
 
     /// Returns the latest rotated cookie header string once after Google replaces
@@ -1257,6 +1622,171 @@ impl AuthenticatedClient {
         let guard = self.cookie.lock().unwrap_or_else(PoisonError::into_inner);
         guard.to_str().ok().map(str::to_owned)
     }
+}
+
+fn validate_page_id_header(id: &str) -> Result<HeaderValue, AuthenticatedError> {
+    if id.is_empty()
+        || !id.bytes().all(|byte| {
+            byte.is_ascii_digit()
+                || byte.is_ascii_alphabetic()
+                || matches!(byte, b'-' | b'_')
+        })
+    {
+        return Err(AuthenticatedError::InvalidCredential);
+    }
+    HeaderValue::from_str(id).map_err(|_| AuthenticatedError::InvalidCredential)
+}
+
+fn find_key<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
+    match v {
+        Value::Object(map) => map
+            .get(key)
+            .or_else(|| map.values().find_map(|child| find_key(child, key))),
+        Value::Array(arr) => arr.iter().find_map(|child| find_key(child, key)),
+        _ => None,
+    }
+}
+
+fn plain_text(node: &Value) -> Option<String> {
+    node["simpleText"]
+        .as_str()
+        .map(str::to_owned)
+        .or_else(|| crate::parser::joined_text(node))
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+fn highest_res_thumbnail_url(node: &Value) -> Option<String> {
+    node["thumbnails"]
+        .as_array()?
+        .iter()
+        .rev()
+        .find_map(|thumb| {
+            let url = thumb["url"].as_str()?.trim();
+            (url.starts_with("https://")
+                && !url.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace()))
+            .then(|| url.to_owned())
+        })
+}
+
+/// Extracts `name`, `handle`, `photo_url`, and optional `email` from
+/// `activeAccountHeaderRenderer` inside `account/account_menu`.
+pub(crate) fn parse_account_profile(v: &Value) -> Option<AccountProfile> {
+    let header = find_key(v, "activeAccountHeaderRenderer")?;
+    let name = plain_text(&header["accountName"]);
+    let handle = plain_text(&header["channelHandle"]);
+    let photo_url = highest_res_thumbnail_url(&header["accountPhoto"]);
+    let email = plain_text(&header["email"]);
+    Some(AccountProfile {
+        name,
+        handle,
+        photo_url,
+        email,
+    })
+}
+
+/// Parses `account/accounts_list` matching `grapedjuice/aeri/src/ytm.rs::parse_channels`,
+/// returning `(google_datasync_user_id, channels)` with the account's own channel first.
+pub(crate) fn parse_account_channels(v: &Value) -> (Option<String>, Vec<AccountChannel>) {
+    fn collect_items<'a>(v: &'a Value, out: &mut Vec<&'a Value>) {
+        match v {
+            Value::Object(map) => {
+                for (k, child) in map {
+                    if k == "accountItem" {
+                        out.push(child);
+                    } else {
+                        collect_items(child, out);
+                    }
+                }
+            }
+            Value::Array(arr) => {
+                for child in arr {
+                    collect_items(child, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let plain = |node: &Value| -> Option<String> {
+        node["simpleText"]
+            .as_str()
+            .map(str::to_owned)
+            .or_else(|| crate::parser::joined_text(node))
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+    };
+    let mut found = Vec::new();
+    collect_items(v, &mut found);
+    let listed: Vec<(bool, Option<String>, AccountChannel)> = found
+        .into_iter()
+        .filter_map(|item| {
+            let tokens = item
+                .pointer("/serviceEndpoint/selectActiveIdentityEndpoint/supportedTokens")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            let datasync = tokens
+                .iter()
+                .find_map(|t| t.pointer("/datasyncIdToken/datasyncIdToken")?.as_str())
+                .and_then(|d| d.split_once("||"));
+            let page_id = tokens
+                .iter()
+                .find_map(|t| t.pointer("/pageIdToken/pageId")?.as_str())
+                .map(str::to_owned);
+            let login = datasync
+                .map(|(a, b)| if b.is_empty() { a } else { b })
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned);
+            let handle = plain(&item["channelHandle"])
+                .or_else(|| plain(&item["accountByline"]).filter(|b| b.starts_with('@')));
+            let has_channel = item["hasChannel"]
+                .as_bool()
+                .or_else(|| {
+                    tokens
+                        .iter()
+                        .find_map(|t| t.pointer("/accountStateToken/hasChannel")?.as_bool())
+                })
+                .unwrap_or(true);
+            let channel = AccountChannel {
+                name: plain(&item["accountName"])?,
+                handle,
+                has_channel,
+                page_id,
+                photo_url: highest_res_thumbnail_url(&item["accountPhoto"]),
+            };
+            Some((
+                item["isSelected"].as_bool().unwrap_or(false),
+                login,
+                channel,
+            ))
+        })
+        .collect();
+    let Some(own) = listed
+        .iter()
+        .position(|(selected, _, channel)| *selected && channel.page_id.is_none())
+    else {
+        return (None, Vec::new());
+    };
+    let user_id = listed[own].1.clone();
+    let alone = listed
+        .iter()
+        .filter(|(_, _, channel)| channel.page_id.is_none())
+        .count()
+        == 1;
+    let mut out = vec![listed[own].2.clone()];
+    for (_, login, channel) in listed {
+        let theirs = match (&user_id, &login) {
+            (Some(own_id), Some(other_id)) => own_id == other_id,
+            _ => alone,
+        };
+        if channel.page_id.is_some()
+            && theirs
+            && !out.iter().any(|existing| existing.page_id == channel.page_id)
+        {
+            out.push(channel);
+        }
+    }
+    (user_id, out)
 }
 
 fn cookie_value<'a>(cookies: &'a str, name: &str) -> Option<&'a str> {
@@ -1427,10 +1957,213 @@ fn explicit_dislike_status(value: &Value, video_id: &str, matched_track: bool) -
     }
 }
 
-fn is_mix_browse_fallback_error(err: &AuthenticatedError) -> bool {
-    matches!(
-        err,
-        AuthenticatedError::Request(Error::Compatibility)
-            | AuthenticatedError::Request(Error::HttpStatus(400 | 404))
-    )
-}
+    fn is_mix_browse_fallback_error(err: &AuthenticatedError) -> bool {
+        matches!(
+            err,
+            AuthenticatedError::Request(Error::Compatibility)
+                | AuthenticatedError::Request(Error::HttpStatus(400 | 404))
+        )
+    }
+
+    #[cfg(test)]
+    mod parity_tests {
+        use super::*;
+        use crate::auth::SessionManager;
+        use crate::{ClientConfig, ClientContext};
+
+        fn test_auth(cookie: &[u8]) -> (Client, SessionManager, AuthenticatedClient) {
+            let client = Client::new(ClientConfig {
+                base_url: "https://music.youtube.com".into(),
+                context: ClientContext {
+                    client_version: "1.20260707.12.00".into(),
+                    language: "en".into(),
+                    region: "US".into(),
+                    visitor_data: None,
+                },
+                timeout: std::time::Duration::from_secs(5),
+            })
+            .unwrap();
+            let mut sessions = SessionManager::default();
+            sessions
+                .activate(
+                    "acct-test",
+                    SystemTime::now() + std::time::Duration::from_secs(3600),
+                )
+                .unwrap();
+            let lease = sessions.lease().unwrap();
+            let auth = AuthenticatedClient::build_for_test(&client, lease, cookie, 0, None).unwrap();
+            (client, sessions, auth)
+        }
+
+        #[test]
+        fn rotate_cookies_ignores_empty_expired_max_age_and_unchanged_values() {
+            let (_c, _s, auth) = test_auth(b"SAPISID=abc; SID=123; SIDCC=old");
+            let mut headers = HeaderMap::new();
+            headers.append(
+                reqwest::header::SET_COOKIE,
+                "SIDCC=old; Domain=.youtube.com; Path=/".parse().unwrap(),
+            );
+            headers.append(
+                reqwest::header::SET_COOKIE,
+                "EMPTY=; Domain=.youtube.com; Path=/".parse().unwrap(),
+            );
+            headers.append(
+                reqwest::header::SET_COOKIE,
+                "DEAD=x; Domain=.youtube.com; Path=/; Max-Age=0".parse().unwrap(),
+            );
+            headers.append(
+                reqwest::header::SET_COOKIE,
+                "OLD=y; Domain=.youtube.com; Path=/; Expires=Wed, 01 Jan 2020 00:00:00 GMT"
+                    .parse()
+                    .unwrap(),
+            );
+            headers.append(
+                reqwest::header::SET_COOKIE,
+                "OTHER=z; Domain=.example.com; Path=/".parse().unwrap(),
+            );
+            assert!(!auth.rotate_cookies(&headers));
+
+            let mut fresh = HeaderMap::new();
+            fresh.append(
+                reqwest::header::SET_COOKIE,
+                "SIDCC=new; Domain=.youtube.com; Path=/; Expires=Wed, 01 Jan 2099 00:00:00 GMT"
+                    .parse()
+                    .unwrap(),
+            );
+            assert!(auth.rotate_cookies(&fresh));
+            let stored = auth
+                .cookie
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .to_str()
+                .unwrap()
+                .to_owned();
+            assert!(stored.contains("SIDCC=new"));
+            assert!(!stored.contains("DEAD="));
+            assert!(!stored.contains("OLD="));
+            assert!(!stored.contains("OTHER="));
+            #[cfg(feature = "native-youtube")]
+            {
+                let rotated = auth.take_rotated_cookie().expect("updated cookie");
+                assert!(rotated.contains("SIDCC=new"));
+                assert!(auth.take_rotated_cookie().is_none());
+            }
+        }
+
+        #[test]
+        fn parses_account_channels_and_switches_channel_keeping_identity() {
+            let payload = json!({
+                "actions": [{
+                    "openPopupAction": {
+                        "popup": {
+                            "multiPageMenuRenderer": {
+                                "sections": [{
+                                    "accountSectionListRenderer": {
+                                        "contents": [{
+                                            "accountItemSectionRenderer": {
+                                                "contents": [
+                                                    {
+                                                        "accountItem": {
+                                                            "accountName": {"simpleText": "Personal"},
+                                                            "channelHandle": {"simpleText": "@personal"},
+                                                            "isSelected": true,
+                                                            "serviceEndpoint": {
+                                                                "selectActiveIdentityEndpoint": {
+                                                                    "supportedTokens": [
+                                                                        {"datasyncIdToken": {"datasyncIdToken": "111||"}},
+                                                                        {"accountStateToken": {"hasChannel": true}}
+                                                                    ]
+                                                                }
+                                                            }
+                                                        }
+                                                    },
+                                                    {
+                                                        "accountItem": {
+                                                            "accountName": {"simpleText": "Brand"},
+                                                            "isSelected": false,
+                                                            "serviceEndpoint": {
+                                                                "selectActiveIdentityEndpoint": {
+                                                                    "supportedTokens": [
+                                                                        {"datasyncIdToken": {"datasyncIdToken": "222||111"}},
+                                                                        {"pageIdToken": {"pageId": "brand_42"}}
+                                                                    ]
+                                                                }
+                                                            }
+                                                        }
+                                                    },
+                                                    {
+                                                        "accountItem": {
+                                                            "accountName": {"simpleText": "Other Brand"},
+                                                            "isSelected": false,
+                                                            "serviceEndpoint": {
+                                                                "selectActiveIdentityEndpoint": {
+                                                                    "supportedTokens": [
+                                                                        {"datasyncIdToken": {"datasyncIdToken": "333||999"}},
+                                                                        {"pageIdToken": {"pageId": "brand_other"}}
+                                                                    ]
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                ]
+                                            }
+                                        }]
+                                    }
+                                }]
+                            }
+                        }
+                    }
+                }]
+            });
+            let (uid, channels) = parse_account_channels(&payload);
+            assert_eq!(uid.as_deref(), Some("111"));
+            assert_eq!(channels.len(), 2);
+            assert_eq!(channels[0].name, "Personal");
+            assert_eq!(channels[0].page_id, None);
+            assert_eq!(channels[1].name, "Brand");
+            assert_eq!(channels[1].page_id.as_deref(), Some("brand_42"));
+
+            let (_c, _s, auth) = test_auth(b"SAPISID=abc; SID=123");
+            let brand = auth.on_channel(Some("brand_42")).unwrap();
+            assert_eq!(brand.cache_id(), auth.cache_id());
+            assert_eq!(brand.page_id(), Some("brand_42"));
+            let back = brand.on_channel(None).unwrap();
+            assert_eq!(back.page_id(), None);
+        }
+
+        #[test]
+        fn parses_account_profile_from_account_menu() {
+            let menu = json!({
+                "actions": [{
+                    "openPopupAction": {
+                        "popup": {
+                            "multiPageMenuRenderer": {
+                                "header": {
+                                    "activeAccountHeaderRenderer": {
+                                        "accountName": {"runs": [{"text": "Ana Pérez"}]},
+                                        "channelHandle": {"simpleText": "@anaperez"},
+                                        "email": {"simpleText": "ana@example.com"},
+                                        "accountPhoto": {
+                                            "thumbnails": [
+                                                {"url": "https://yt3.ggpht.com/s48.jpg"},
+                                                {"url": "https://yt3.ggpht.com/s176.jpg"}
+                                            ]
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }]
+            });
+            let profile = parse_account_profile(&menu).expect("profile");
+            assert_eq!(profile.name.as_deref(), Some("Ana Pérez"));
+            assert_eq!(profile.handle.as_deref(), Some("@anaperez"));
+            assert_eq!(profile.email.as_deref(), Some("ana@example.com"));
+            assert_eq!(
+                profile.photo_url.as_deref(),
+                Some("https://yt3.ggpht.com/s176.jpg")
+            );
+            assert!(parse_account_profile(&json!({})).is_none());
+        }
+    }
