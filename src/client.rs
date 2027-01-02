@@ -30,8 +30,8 @@ pub use authenticated::{TasteArtist, TasteProfile};
 pub use lyrics::{
     BasicRomanizer, BetterLyricsProvider, LrclibLyricsProvider, LyricLine, LyricWord, LyricsError,
     LyricsOffsetStore, LyricsProvider, LyricsRomanizer, LyricsTranslator, NeteaseLyricsProvider,
-    SongLyrics, UnisonLyricsProvider, WordSyncedLine, YtMusicLyricsProvider, lyrics_with_fallback,
-    netease_lyrics_enabled, retime_lyrics, set_netease_lyrics_enabled,
+    SongLyrics, UnisonLyricsProvider, WordSyncedLine, YtMusicLyricsProvider, lyrics_best_parallel,
+    lyrics_with_fallback, netease_lyrics_enabled, retime_lyrics, set_netease_lyrics_enabled,
 };
 pub use metrics::{ClientDiagnostics, ClientOperations, HttpRequestStats, OperationDiagnostics};
 use metrics::{Metrics, Operation};
@@ -1227,7 +1227,10 @@ fn parse_android_vr_album_tracks(value: &Value) -> Vec<Track> {
     collect_panels(value, &mut panels);
     let mut tracks = Vec::new();
     for panel in panels {
-        let Some(video_id) = panel["videoId"].as_str().filter(|id| is_youtube_video_id(id)) else {
+        let Some(video_id) = panel["videoId"]
+            .as_str()
+            .filter(|id| is_youtube_video_id(id))
+        else {
             continue;
         };
         let title = panel["title"]["runs"]

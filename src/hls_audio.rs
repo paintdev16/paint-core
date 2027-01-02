@@ -59,14 +59,12 @@ const RATES: [u32; 13] = [
 ];
 
 /// Callback that re-resolves fresh VOD HLS segment URLs when signed URLs expire.
-pub(crate) type HlsRefresher = Arc<
-    dyn Fn() -> Pin<Box<dyn Future<Output = Option<Vec<(f64, Url)>>> + Send>> + Send + Sync,
->;
+pub(crate) type HlsRefresher =
+    Arc<dyn Fn() -> Pin<Box<dyn Future<Output = Option<Vec<(f64, Url)>>> + Send>> + Send + Sync>;
 
 /// Callback that re-resolves a fresh live media playlist URL when the current one expires.
-pub(crate) type LivePlaylistRefresher = Arc<
-    dyn Fn() -> Pin<Box<dyn Future<Output = Option<Url>> + Send>> + Send + Sync,
->;
+pub(crate) type LivePlaylistRefresher =
+    Arc<dyn Fn() -> Pin<Box<dyn Future<Output = Option<Url>> + Send>> + Send + Sync>;
 
 /// Configuration for a growing live HLS playlist.
 #[derive(Clone)]
@@ -166,9 +164,9 @@ impl HlsSource {
         live: Option<HlsLiveConfig>,
     ) -> Self {
         let initial_ended = live.is_none();
-        let live_next_seq = live
-            .as_ref()
-            .map_or(0, |cfg| cfg.media_sequence.saturating_add(segments.len() as u64));
+        let live_next_seq = live.as_ref().map_or(0, |cfg| {
+            cfg.media_sequence.saturating_add(segments.len() as u64)
+        });
         let shared = Arc::new(HlsShared {
             duration,
             live: live.clone(),
@@ -267,10 +265,10 @@ impl HlsSource {
         if state.ended && idx == state.segments.len() {
             return f64::INFINITY;
         }
-        let end_time = state
-            .segments
-            .get(idx)
-            .map_or_else(|| state.segments.last().map_or(target, |(s, _)| *s + 4.0), |(s, _)| *s);
+        let end_time = state.segments.get(idx).map_or_else(
+            || state.segments.last().map_or(target, |(s, _)| *s + 4.0),
+            |(s, _)| *s,
+        );
         (end_time - target).max(0.0)
     }
 
@@ -280,7 +278,9 @@ impl HlsSource {
         }
         let state = self.owner.0.state.lock().unwrap();
         let target = at.as_secs_f64();
-        let idx = state.segments.partition_point(|(start, _)| *start <= target);
+        let idx = state
+            .segments
+            .partition_point(|(start, _)| *start <= target);
         idx.saturating_sub(1)
             .min(state.segments.len().saturating_sub(1))
     }
@@ -335,7 +335,10 @@ impl HlsSource {
 
     /// Opens an in-memory decoder that reads strictly ready segments without triggering
     /// waits or shifting the shared playback cursor (used by `improve_align`).
-    pub(crate) fn open_decoder_in_memory(&self, at: Duration) -> Result<HlsInMemoryPcmSource, String> {
+    pub(crate) fn open_decoder_in_memory(
+        &self,
+        at: Duration,
+    ) -> Result<HlsInMemoryPcmSource, String> {
         if self.is_live() && !at.is_zero() {
             return Err("no se admite alinear una transmisión en vivo".into());
         }
@@ -671,7 +674,9 @@ async fn worker_loop(
 }
 
 async fn run_live_poller(shared: Arc<HlsShared>, client: Client, mut live: HlsLiveConfig) {
-    let interval = live.target_duration.clamp(Duration::from_secs(1), Duration::from_secs(10));
+    let interval = live
+        .target_duration
+        .clamp(Duration::from_secs(1), Duration::from_secs(10));
     let mut failures = 0usize;
     let mut refreshes = 0usize;
     loop {
@@ -804,7 +809,10 @@ pub(crate) fn parse_media_playlist(media: &str) -> ParsedHlsPlaylist {
 /// `hls::safari_playlist`): requires `#EXT-X-ENDLIST`, rejects `#EXT-X-MAP`,
 /// `#EXT-X-BYTERANGE`, and encrypted `#EXT-X-KEY` (anything other than `METHOD=NONE`),
 /// resolves relative segment URLs against `base`, and enforces strict `#EXTINF` pairing.
-pub(crate) fn parse_safari_media_playlist(base: &Url, text: &str) -> Result<SafariPlaylist, String> {
+pub(crate) fn parse_safari_media_playlist(
+    base: &Url,
+    text: &str,
+) -> Result<SafariPlaylist, String> {
     if !text.lines().any(|line| line.trim() == "#EXT-X-ENDLIST") {
         return Err("Safari devolvió una playlist HLS sin finalizar (#EXT-X-ENDLIST)".into());
     }
@@ -1294,13 +1302,16 @@ https://rr1.googlevideo.com/seg1.ts
         let unfinished = "#EXTM3U\n#EXTINF:5.0,\nseg0.ts\n";
         assert!(parse_safari_media_playlist(&base, unfinished).is_err());
 
-        let with_map = "#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:5.0,\nseg0.ts\n#EXT-X-ENDLIST\n";
+        let with_map =
+            "#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:5.0,\nseg0.ts\n#EXT-X-ENDLIST\n";
         assert!(parse_safari_media_playlist(&base, with_map).is_err());
 
-        let with_byterange = "#EXTM3U\n#EXT-X-BYTERANGE:100@0\n#EXTINF:5.0,\nseg0.ts\n#EXT-X-ENDLIST\n";
+        let with_byterange =
+            "#EXTM3U\n#EXT-X-BYTERANGE:100@0\n#EXTINF:5.0,\nseg0.ts\n#EXT-X-ENDLIST\n";
         assert!(parse_safari_media_playlist(&base, with_byterange).is_err());
 
-        let encrypted = "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"k\"\n#EXTINF:5.0,\nseg0.ts\n#EXT-X-ENDLIST\n";
+        let encrypted =
+            "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"k\"\n#EXTINF:5.0,\nseg0.ts\n#EXT-X-ENDLIST\n";
         assert!(parse_safari_media_playlist(&base, encrypted).is_err());
 
         let orphan = "#EXTM3U\n#EXTINF:5.0,\n#EXT-X-ENDLIST\n";

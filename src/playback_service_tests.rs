@@ -193,7 +193,10 @@ async fn failed_snapshot_keeps_the_position_for_resume() {
     actor.current = Some(Slot {
         entry: entry.clone(),
         at: position,
-        phase: Phase::Loading(tokio::spawn(std::future::pending()), LoadingCancel::default()),
+        phase: Phase::Loading(
+            tokio::spawn(std::future::pending()),
+            LoadingCancel::default(),
+        ),
         automatic: false,
         revisiting: None,
         authorized: None,
@@ -542,7 +545,9 @@ async fn autoplay_runs_after_a_late_manual_enqueue_and_omits_duplicate_songs() {
             let mut events = service.subscribe_events();
             let radio: RadioLoader = Arc::new(|request| {
                 Box::pin(async move {
-                    assert!(matches!(request, RadioRequest::First { seed, mix: None } if seed == FIRST));
+                    assert!(
+                        matches!(request, RadioRequest::First { seed, mix: None } if seed == FIRST)
+                    );
                     Ok(RadioBatch {
                         tracks: radio_tracks(&[FIRST, SECOND, SECOND, THIRD]),
                         chips: Vec::new(),
@@ -725,7 +730,10 @@ async fn autoplay_controls_preserve_the_explicit_repeat_of_a_recommendation() {
     actor.current = Some(Slot {
         entry: repeated.clone(),
         at: Duration::ZERO,
-        phase: Phase::Loading(tokio::spawn(std::future::pending()), LoadingCancel::default()),
+        phase: Phase::Loading(
+            tokio::spawn(std::future::pending()),
+            LoadingCancel::default(),
+        ),
         automatic: true,
         revisiting: None,
         authorized: None,
@@ -1044,7 +1052,10 @@ async fn a_pending_seek_keeps_the_current_audio_playing() {
     actor.seek = Some(Slot {
         entry: entry.clone(),
         at: target,
-        phase: Phase::Loading(tokio::spawn(std::future::pending()), LoadingCancel::default()),
+        phase: Phase::Loading(
+            tokio::spawn(std::future::pending()),
+            LoadingCancel::default(),
+        ),
         automatic: false,
         revisiting: None,
         authorized: None,
@@ -1161,9 +1172,10 @@ async fn failed_seek_keeps_the_current_occurrence_even_after_the_old_audio_ends(
     actor.seek = Some(Slot {
         entry: entry.clone(),
         at: target,
-        phase: Phase::Loading(tokio::spawn(async {
-            Err("se interrumpió el rango de audio".into())
-        }), LoadingCancel::default()),
+        phase: Phase::Loading(
+            tokio::spawn(async { Err("se interrumpió el rango de audio".into()) }),
+            LoadingCancel::default(),
+        ),
         automatic: false,
         revisiting: None,
         authorized: None,
@@ -2893,7 +2905,11 @@ fn output_watchdog_reopens_after_stall_and_resets_when_ticks_advance() {
     assert_eq!(watchdog.observe(false, 10, t0), StallStatus::Ok);
     assert_eq!(watchdog.observe(true, 10, t0), StallStatus::Ok);
     assert_eq!(
-        watchdog.observe(true, 10, t0 + OUTPUT_STALL_TIMEOUT - Duration::from_millis(1)),
+        watchdog.observe(
+            true,
+            10,
+            t0 + OUTPUT_STALL_TIMEOUT - Duration::from_millis(1)
+        ),
         StallStatus::Ok
     );
     assert_eq!(
@@ -2903,7 +2919,11 @@ fn output_watchdog_reopens_after_stall_and_resets_when_ticks_advance() {
 
     // Tick advancing clears attempts and stall timer.
     assert_eq!(
-        watchdog.observe(true, 11, t0 + OUTPUT_STALL_TIMEOUT + Duration::from_millis(50)),
+        watchdog.observe(
+            true,
+            11,
+            t0 + OUTPUT_STALL_TIMEOUT + Duration::from_millis(50)
+        ),
         StallStatus::Ok
     );
 

@@ -182,7 +182,8 @@ pub fn build_forgotten_favorites(
         let age_bonus = days_ago.min(365) / 10;
         let favorite_bonus = if is_favorite { 50 } else { 0 };
         let listen_bonus = (stats.total_seconds / 60).min(120);
-        let score = favorite_bonus + stats.play_count * 10 + affinity_score * 3 + listen_bonus + age_bonus;
+        let score =
+            favorite_bonus + stats.play_count * 10 + affinity_score * 3 + listen_bonus + age_bonus;
         let edition_key = edition_dedup_key(&track);
         candidates.push(ScoredCandidate {
             track,
@@ -229,12 +230,10 @@ pub fn build_forgotten_favorites(
         return None;
     }
 
-    let thumbnail = items
-        .iter()
-        .find_map(|item| match &item.row.hit {
-            SuggestionHit::Track(t) => t.thumbnails.first().cloned(),
-            _ => None,
-        });
+    let thumbnail = items.iter().find_map(|item| match &item.row.hit {
+        SuggestionHit::Track(t) => t.thumbnails.first().cloned(),
+        _ => None,
+    });
 
     Some(HomeFeedSection {
         id: "local:forgotten_favorites".to_owned(),
@@ -278,33 +277,34 @@ pub fn build_quick_picks(
     }
 
     let mut by_id: HashMap<String, PickCandidate> = HashMap::new();
-    let add_pool = |pool: &[Track], base_score: u64, target: &mut HashMap<String, PickCandidate>| {
-        for (idx, track) in pool.iter().enumerate() {
-            if current_video_id == Some(track.video_id.as_str()) {
-                continue;
+    let add_pool =
+        |pool: &[Track], base_score: u64, target: &mut HashMap<String, PickCandidate>| {
+            for (idx, track) in pool.iter().enumerate() {
+                if current_video_id == Some(track.video_id.as_str()) {
+                    continue;
+                }
+                let artist_key = primary_artist_key(track);
+                let affinity = artist_freq.get(&artist_key).copied().unwrap_or(0) * 4;
+                let recency = 15u64.saturating_sub(idx as u64);
+                let shown_penalty = if recently_shown_ids.contains(&track.video_id) {
+                    20
+                } else {
+                    0
+                };
+                let score = (base_score + affinity + recency).saturating_sub(shown_penalty);
+                let entry = target
+                    .entry(track.video_id.clone())
+                    .or_insert_with(|| PickCandidate {
+                        track: track.clone(),
+                        score,
+                        artist_key: artist_key.clone(),
+                        edition_key: edition_dedup_key(track),
+                    });
+                if score > entry.score {
+                    entry.score = score;
+                }
             }
-            let artist_key = primary_artist_key(track);
-            let affinity = artist_freq.get(&artist_key).copied().unwrap_or(0) * 4;
-            let recency = 15u64.saturating_sub(idx as u64);
-            let shown_penalty = if recently_shown_ids.contains(&track.video_id) {
-                20
-            } else {
-                0
-            };
-            let score = (base_score + affinity + recency).saturating_sub(shown_penalty);
-            let entry = target
-                .entry(track.video_id.clone())
-                .or_insert_with(|| PickCandidate {
-                    track: track.clone(),
-                    score,
-                    artist_key: artist_key.clone(),
-                    edition_key: edition_dedup_key(track),
-                });
-            if score > entry.score {
-                entry.score = score;
-            }
-        }
-    };
+        };
 
     add_pool(favorite_tracks, 45, &mut by_id);
     add_pool(history_tracks, 35, &mut by_id);
@@ -390,7 +390,10 @@ pub fn build_local_mixes(
         for artist in &track.artists {
             let key = normalize_match_text(artist);
             if !key.is_empty() {
-                related_by_artist.entry(key).or_default().push(track.clone());
+                related_by_artist
+                    .entry(key)
+                    .or_default()
+                    .push(track.clone());
             }
         }
     }
@@ -618,9 +621,7 @@ pub fn build_speed_dial_pool_with_state(
     let mut event_tracks: HashMap<String, Track> = HashMap::new();
     for event in history_events {
         *freq_by_id.entry(event.video_id.clone()).or_default() += 1;
-        let last = last_played_by_id
-            .entry(event.video_id.clone())
-            .or_default();
+        let last = last_played_by_id.entry(event.video_id.clone()).or_default();
         if event.played_at_unix > *last {
             *last = event.played_at_unix;
         }
@@ -643,11 +644,7 @@ pub fn build_speed_dial_pool_with_state(
     for (idx, track) in history_tracks.iter().enumerate() {
         let freq = freq_by_id.get(&track.video_id).copied().unwrap_or(1);
         let recency_rank = history_tracks.len().saturating_sub(idx) as u64;
-        let ts_bonus = last_played_by_id
-            .get(&track.video_id)
-            .copied()
-            .unwrap_or(0)
-            / 86_400;
+        let ts_bonus = last_played_by_id.get(&track.video_id).copied().unwrap_or(0) / 86_400;
         let score = freq.saturating_mul(20) + recency_rank + ts_bonus.min(500);
         history_map
             .entry(track.video_id.clone())
@@ -669,10 +666,7 @@ pub fn build_speed_dial_pool_with_state(
     }
 
     let mut ranked_history: Vec<(u64, Track)> = history_map.into_values().collect();
-    ranked_history.sort_by(|a, b| {
-        b.0.cmp(&a.0)
-            .then_with(|| a.1.video_id.cmp(&b.1.video_id))
-    });
+    ranked_history.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.video_id.cmp(&b.1.video_id)));
 
     // Gather deduplicated candidate pool keyed by real (kind, id) — never by title.
     let mut seen_keys: HashSet<(u8, String)> = HashSet::new();
@@ -749,7 +743,8 @@ pub fn build_speed_dial_pool_with_state(
     // Extract pinned entries first so they stay anchored at the front and are never evicted.
     let pinned_set: HashSet<&str> = state.pinned_ids.iter().map(String::as_str).collect();
     let mut pinned_map: HashMap<String, (String, HomeFeedItem, String)> = HashMap::new();
-    let mut unpinned_pool: Vec<(String, HomeFeedItem, String)> = Vec::with_capacity(full_order.len());
+    let mut unpinned_pool: Vec<(String, HomeFeedItem, String)> =
+        Vec::with_capacity(full_order.len());
     for entry in full_order {
         if pinned_set.contains(entry.0.as_str()) {
             pinned_map.entry(entry.0.clone()).or_insert(entry);
@@ -878,7 +873,8 @@ pub fn build_speed_dial_pool_with_state(
                 continue;
             }
             let artist = &entry.2;
-            if !artist.is_empty() && page_artists.get(artist).copied().unwrap_or(0) >= max_per_artist
+            if !artist.is_empty()
+                && page_artists.get(artist).copied().unwrap_or(0) >= max_per_artist
             {
                 deferred.push(entry);
                 continue;

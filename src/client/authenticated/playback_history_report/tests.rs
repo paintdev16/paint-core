@@ -252,12 +252,21 @@ async fn play_start_and_watchtime_reuse_cpn_and_include_sts() {
         .mount(&server)
         .await;
 
-    let session = client.report_play_start(VIDEO_ID, Some(20732)).await.unwrap();
+    let session = client
+        .report_play_start(VIDEO_ID, Some(20732))
+        .await
+        .unwrap();
     assert_eq!(session.flush_at, vec![10, 20, 30]);
     assert_eq!(session.flush_every, 40);
 
-    client.report_watchtime(&session, 0.0, 10.0, 10.0, false).await.unwrap();
-    client.report_watchtime(&session, 10.0, 25.5, 25.5, true).await.unwrap();
+    client
+        .report_watchtime(&session, 0.0, 10.0, 10.0, false)
+        .await
+        .unwrap();
+    client
+        .report_watchtime(&session, 10.0, 25.5, 25.5, true)
+        .await
+        .unwrap();
 
     let requests = server.received_requests().await.unwrap();
     let cpn_of = |idx: usize| -> String {
@@ -271,9 +280,24 @@ async fn play_start_and_watchtime_reuse_cpn_and_include_sts() {
     };
     assert_eq!(cpn_of(1), cpn_of(2));
     assert_eq!(cpn_of(2), cpn_of(3));
-    let playing_state = requests[2].url.query_pairs().find(|(k, _)| k == "state").unwrap().1;
+    let playing_state = requests[2]
+        .url
+        .query_pairs()
+        .find(|(k, _)| k == "state")
+        .unwrap()
+        .1;
     assert_eq!(playing_state, "playing");
-    let final_state = requests[3].url.query_pairs().find(|(k, _)| k == "state").unwrap().1;
+    let final_state = requests[3]
+        .url
+        .query_pairs()
+        .find(|(k, _)| k == "state")
+        .unwrap()
+        .1;
     assert_eq!(final_state, "paused");
-    assert!(requests[3].url.query_pairs().any(|(k, v)| k == "final" && v == "1"));
+    assert!(
+        requests[3]
+            .url
+            .query_pairs()
+            .any(|(k, v)| k == "final" && v == "1")
+    );
 }

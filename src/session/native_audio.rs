@@ -1220,11 +1220,7 @@ impl AacQueue {
         let pitch_ctrl = Arc::new(super::dsp::SpeedControl::default());
         pitch_ctrl.set_speed(1.0);
         pitch_ctrl.set_keep_pitch(true);
-        let source = QueuedTempo::new(
-            speed_source,
-            pitch_ctrl,
-            Arc::clone(&self.speed_control),
-        );
+        let source = QueuedTempo::new(speed_source, pitch_ctrl, Arc::clone(&self.speed_control));
         let stream_norm = if track_gain == 1.0 && channels <= 2 && (8_000..=192_000).contains(&rate)
         {
             ebur128::EbuR128::new(
@@ -1348,8 +1344,13 @@ impl AacQueue {
     ) -> Result<QueuedAac, AacPlaybackError> {
         let track_gain = prepared.loudness_gain();
         let window = Arc::clone(&prepared.source.window);
-        let mut ticket =
-            self.enqueue_normalized(prepared.source, prepared.expected, None, track_gain, previous)?;
+        let mut ticket = self.enqueue_normalized(
+            prepared.source,
+            prepared.expected,
+            None,
+            track_gain,
+            previous,
+        )?;
         ticket.buffered = Some((window, prepared.at));
         Ok(ticket)
     }
@@ -1416,11 +1417,7 @@ impl AacQueue {
         let pitch_ctrl = Arc::new(super::dsp::SpeedControl::default());
         pitch_ctrl.set_speed(1.0);
         pitch_ctrl.set_keep_pitch(true);
-        let source = QueuedTempo::new(
-            speed_source,
-            pitch_ctrl,
-            Arc::clone(&self.speed_control),
-        );
+        let source = QueuedTempo::new(speed_source, pitch_ctrl, Arc::clone(&self.speed_control));
         let stream_norm = if track_gain == 1.0 && channels <= 2 && (8_000..=192_000).contains(&rate)
         {
             ebur128::EbuR128::new(

@@ -31,9 +31,7 @@ pub(crate) fn parse_radio_response(
             .or_else(|| panel["items"].as_array())
             .ok_or(Error::RadioCompatibility)?;
         append_rows(&mut items, &mut page.continuation, rows, source);
-        if !is_chip
-            && let Some(token) = panel_cursor(panel)
-        {
+        if !is_chip && let Some(token) = panel_cursor(panel) {
             page.continuation = Some(continuation(source, token, true));
         }
         page.tracks = filter_radio_tracks(items, is_chip);
@@ -79,9 +77,9 @@ fn first_queue(response: &Value) -> Option<&Value> {
     let tabs = response.pointer(
         "/contents/singleColumnMusicWatchNextResultsRenderer/tabbedRenderer/watchNextTabbedResultsRenderer/tabs",
     )?;
-    tabs.as_array()?.iter().find_map(|tab| {
-        tab.pointer("/tabRenderer/content/musicQueueRenderer")
-    })
+    tabs.as_array()?
+        .iter()
+        .find_map(|tab| tab.pointer("/tabRenderer/content/musicQueueRenderer"))
 }
 
 fn first_panel(response: &Value) -> Option<&Value> {

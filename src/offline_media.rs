@@ -297,7 +297,8 @@ impl OfflineMediaStore {
 
     /// Returns the canonical temporary `.part` path for a resumable download.
     pub fn part_path(&self, media_id: &str) -> PathBuf {
-        self.root.join(format!("{}.part", stable_file_name(media_id)))
+        self.root
+            .join(format!("{}.part", stable_file_name(media_id)))
     }
 
     /// Verifies a completed `.part` file incrementally (size + SHA-256), atomically
@@ -810,12 +811,7 @@ impl OfflineMediaStore {
         if available == 0 {
             return Err(OfflineMediaError::LimitExceeded);
         }
-        let response = self
-            .http
-            .get(url)
-            .send()
-            .await
-            .map_err(map_reqwest_error)?;
+        let response = self.http.get(url).send().await.map_err(map_reqwest_error)?;
         if !response.status().is_success() {
             return Err(OfflineMediaError::HttpStatus(response.status().as_u16()));
         }
@@ -1346,9 +1342,7 @@ pub(crate) fn map_reqwest_error(error: reqwest::Error) -> OfflineMediaError {
 
 pub(crate) fn map_io_error(error: io::Error) -> OfflineMediaError {
     match error.kind() {
-        io::ErrorKind::PermissionDenied => {
-            OfflineMediaError::PermissionDenied(error.to_string())
-        }
+        io::ErrorKind::PermissionDenied => OfflineMediaError::PermissionDenied(error.to_string()),
         io::ErrorKind::StorageFull => OfflineMediaError::InsufficientStorage {
             required: 0,
             available: 0,
@@ -1363,15 +1357,27 @@ mod metadata_tests {
 
     #[test]
     fn maps_video_versions_tracks_kept_for_and_resolves_folders() {
-        let dir = std::env::temp_dir().join(format!("paint-core-offline-meta-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("paint-core-offline-meta-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let store = OfflineMediaStore::open(&dir, NonZeroUsize::new(1024 * 1024).unwrap()).unwrap();
         let data = b"fake-audio-payload";
-        store.save_bytes_with_policy("song_auto01", data, Some("audio/mp4"), true).unwrap();
-        store.save_bytes_with_policy("song_manu01", data, Some("audio/mp4"), false).unwrap();
+        store
+            .save_bytes_with_policy("song_auto01", data, Some("audio/mp4"), true)
+            .unwrap();
+        store
+            .save_bytes_with_policy("song_manu01", data, Some("audio/mp4"), false)
+            .unwrap();
 
-        assert!(store.link_video_version("song_auto01", "mv_video_01").unwrap());
-        assert_eq!(store.resolve_path_for_video("mv_video_01"), store.path_for("song_auto01"));
+        assert!(
+            store
+                .link_video_version("song_auto01", "mv_video_01")
+                .unwrap()
+        );
+        assert_eq!(
+            store.resolve_path_for_video("mv_video_01"),
+            store.path_for("song_auto01")
+        );
 
         store.retain_for_playlist("song_auto01", "PL1").unwrap();
         store.retain_for_playlist("song_auto01", "PL2").unwrap();
@@ -1385,7 +1391,10 @@ mod metadata_tests {
         assert!(!store.release_from_playlist("song_manu01", "PL1").unwrap());
         assert!(store.path_for("song_manu01").is_some());
 
-        assert_eq!(resolve_list_folder(FolderLayout::Flat, "Album", Some("Artist")), None);
+        assert_eq!(
+            resolve_list_folder(FolderLayout::Flat, "Album", Some("Artist")),
+            None
+        );
         assert_eq!(
             resolve_list_folder(FolderLayout::ByList, "My:Album?", None),
             Some(PathBuf::from("My_Album_"))

@@ -1051,10 +1051,7 @@ impl PlaybackService {
 
     /// Switches the active radio queue to an alternate YouTube Music mix chip (`RDAT...`),
     /// or restores the default song radio when `mix_id` is `None`.
-    pub async fn set_radio_mix(
-        &self,
-        mix_id: Option<String>,
-    ) -> Result<(), PlaybackServiceError> {
+    pub async fn set_radio_mix(&self, mix_id: Option<String>) -> Result<(), PlaybackServiceError> {
         if self.offline.is_some() && mix_id.is_some() {
             return Err(PlaybackServiceError::OfflineUnavailable);
         }
@@ -1363,7 +1360,10 @@ impl LoadingCancel {
         if self.cancelled.load(Ordering::Acquire) {
             source.cancel();
         } else {
-            *self.source.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+            *self
+                .source
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
                 Some(LoadingSource::Range(source));
         }
     }
@@ -1372,7 +1372,10 @@ impl LoadingCancel {
         if self.cancelled.load(Ordering::Acquire) {
             source.cancel();
         } else {
-            *self.source.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+            *self
+                .source
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
                 Some(LoadingSource::Hls(source));
         }
     }
@@ -1381,7 +1384,10 @@ impl LoadingCancel {
         if self.cancelled.load(Ordering::Acquire) {
             source.cancel();
         } else {
-            *self.source.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+            *self
+                .source
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
                 Some(LoadingSource::Dash(source));
         }
     }
@@ -2636,7 +2642,9 @@ impl Actor {
                 }
             };
             let preset_audio = match preset_audio {
-                Some(Audio::Remote(ref source)) if source.is_refused() && codec_override.is_none() => {
+                Some(Audio::Remote(ref source))
+                    if source.is_refused() && codec_override.is_none() =>
+                {
                     crate::native_source::enable_visionos_hls();
                     crate::native_source::invalidate_cached_video(&id);
                     crate::android_diag(&format!(
@@ -3096,8 +3104,9 @@ impl Actor {
             let pos = current.position();
             let enough_left = duration.is_none_or(|d| d.saturating_sub(pos) >= IMPROVE_MIN_LEFT);
             if enough_left {
-                let target = duration
-                    .map_or(pos + IMPROVE_LEAD, |d| (pos + IMPROVE_LEAD).min(d.saturating_sub(Duration::from_secs(1))));
+                let target = duration.map_or(pos + IMPROVE_LEAD, |d| {
+                    (pos + IMPROVE_LEAD).min(d.saturating_sub(Duration::from_secs(1)))
+                });
                 self.improve_attempted_for = Some(current.entry.id);
                 crate::native_source::enable_visionos_hls();
                 crate::native_source::invalidate_cached_video(&current.entry.video_id);
@@ -3767,7 +3776,8 @@ impl Actor {
             // cutoff experiment). Switch the entire session to HLS `itag 234`!
             crate::native_source::enable_visionos_hls();
         }
-        let is_recoverable_remote = matches!(audio, Audio::Remote(_) | Audio::Hls(_) | Audio::Dash(_));
+        let is_recoverable_remote =
+            matches!(audio, Audio::Remote(_) | Audio::Hls(_) | Audio::Dash(_));
         if matches!(
             error,
             AacPlaybackError::Incomplete | AacPlaybackError::Decode(_)
@@ -3808,9 +3818,8 @@ impl Actor {
                 Some(self.continue_slot_with_codec(&slot, position, None, codec_override));
         } else {
             let entry = slot.entry.clone();
-            let has_next = !self.pending.is_empty()
-                || !self.forward.is_empty()
-                || self.radio.enabled();
+            let has_next =
+                !self.pending.is_empty() || !self.forward.is_empty() || self.radio.enabled();
             if has_next {
                 // Report the broken track and keep the queue moving instead of freezing playback.
                 crate::android_diag(&format!(
@@ -4088,7 +4097,10 @@ impl Actor {
     /// Prepares HLS `IMPROVE_LEAD` (3s) ahead of the playhead, aligns it by audio content
     /// strictly from memory (`improve_align`), and swaps seamlessly with a micro-fade-in.
     async fn complete_improve(&mut self) {
-        if let Some(Improve::Loading(Slot { phase: Phase::Loading(job, _), .. })) = &self.improve
+        if let Some(Improve::Loading(Slot {
+            phase: Phase::Loading(job, _),
+            ..
+        })) = &self.improve
             && job.is_finished()
         {
             let Some(Improve::Loading(Slot {
@@ -4257,7 +4269,13 @@ impl Actor {
                 Some(current),
             ) if self.seek.is_none()
                 && current.entry.id == entry.id
-                && matches!(current.phase, Phase::Ready { audio: Audio::Remote(_), .. }) =>
+                && matches!(
+                    current.phase,
+                    Phase::Ready {
+                        audio: Audio::Remote(_),
+                        ..
+                    }
+                ) =>
             {
                 let pos = current.position();
                 let in_hand_ready = match &loaded.audio {
@@ -4295,7 +4313,13 @@ impl Actor {
             }
             (Some(Improve::Aligning { entry, .. }), Some(current))
                 if current.entry.id != entry.id
-                    || !matches!(current.phase, Phase::Ready { audio: Audio::Remote(_), .. }) =>
+                    || !matches!(
+                        current.phase,
+                        Phase::Ready {
+                            audio: Audio::Remote(_),
+                            ..
+                        }
+                    ) =>
             {
                 self.cancel_improve();
                 return;
@@ -4357,7 +4381,10 @@ impl Actor {
         let announced = matches!(
             &self.current,
             Some(Slot {
-                phase: Phase::Ready { announced: true, .. },
+                phase: Phase::Ready {
+                    announced: true,
+                    ..
+                },
                 ..
             })
         );

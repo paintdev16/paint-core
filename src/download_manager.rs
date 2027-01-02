@@ -23,11 +23,11 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{Semaphore, broadcast, watch};
 use tokio::task::JoinSet;
 
-use crate::offline_media::{OfflineMediaError, OfflineMediaItem, OfflineMediaStore};
 #[cfg(feature = "native-youtube")]
 use crate::AuthenticatedClient;
 #[cfg(feature = "native-youtube")]
 use crate::native_source::{AudioCodec, AudioQuality};
+use crate::offline_media::{OfflineMediaError, OfflineMediaItem, OfflineMediaStore};
 
 #[cfg(feature = "native-youtube")]
 type UrlRefresherSlot = Option<crate::native_range::UrlRefresher>;
@@ -247,11 +247,8 @@ struct PersistedEntry {
 
 impl PersistedEntry {
     fn snapshot(&self, speed_bytes_per_sec: u64) -> DownloadItemSnapshot {
-        let eta_seconds = compute_eta_seconds(
-            self.total_bytes,
-            self.downloaded_bytes,
-            speed_bytes_per_sec,
-        );
+        let eta_seconds =
+            compute_eta_seconds(self.total_bytes, self.downloaded_bytes, speed_bytes_per_sec);
         DownloadItemSnapshot {
             media_id: self.media_id.clone(),
             title: self.title.clone(),
@@ -488,7 +485,10 @@ impl DownloadManager {
             .entries
             .get_mut(media_id)
             .ok_or(OfflineMediaError::NotFound)?;
-        if matches!(entry.state, DownloadState::Completed | DownloadState::Cancelled) {
+        if matches!(
+            entry.state,
+            DownloadState::Completed | DownloadState::Cancelled
+        ) {
             return Ok(());
         }
         entry.state = DownloadState::Paused;
@@ -787,7 +787,10 @@ impl DownloadManager {
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .clone();
                     crate::native_source::invalidate_download_stream(&vid, auth.as_deref()).await;
-                    if auth.as_ref().is_some_and(|c| c.stream_cache_scope().is_ok()) {
+                    if auth
+                        .as_ref()
+                        .is_some_and(|c| c.stream_cache_scope().is_ok())
+                    {
                         force_auth = true;
                         let _ = fs::remove_file(self.store.part_path(&media_id));
                         self.clear_completed_ranges(&media_id);
@@ -968,10 +971,7 @@ impl DownloadManager {
                 {
                     let len = cached_bytes.len() as u64;
                     let codec_ok = allow_opus || cached_header.codec == "aac";
-                    if codec_ok
-                        && len > 0
-                        && len <= self.config.max_file_bytes
-                        && len <= available
+                    if codec_ok && len > 0 && len <= self.config.max_file_bytes && len <= available
                     {
                         let ct = if cached_header.codec == "opus" {
                             "audio/webm"
@@ -1116,11 +1116,7 @@ impl DownloadManager {
         .await?;
 
         let status = response.status();
-        if let Some(v) = response
-            .headers()
-            .get(ETAG)
-            .and_then(|v| v.to_str().ok())
-        {
+        if let Some(v) = response.headers().get(ETAG).and_then(|v| v.to_str().ok()) {
             etag = Some(v.to_owned());
         }
         if let Some(v) = response
@@ -1395,7 +1391,9 @@ impl DownloadManager {
                             let resp = match fetch_res {
                                 Ok((resp, _)) => resp,
                                 Err(err) => {
-                                    if is_retryable(&err) && attempt < max_retries && !is_cancelled()
+                                    if is_retryable(&err)
+                                        && attempt < max_retries
+                                        && !is_cancelled()
                                     {
                                         attempt += 1;
                                         let delay = init_delay
@@ -1445,7 +1443,9 @@ impl DownloadManager {
                                 }
                                 other => {
                                     let err = OfflineMediaError::HttpStatus(other.as_u16());
-                                    if is_retryable(&err) && attempt < max_retries && !is_cancelled()
+                                    if is_retryable(&err)
+                                        && attempt < max_retries
+                                        && !is_cancelled()
                                     {
                                         attempt += 1;
                                         let delay = init_delay
@@ -1487,8 +1487,7 @@ impl DownloadManager {
                                         .seek(SeekFrom::Start(pos))
                                         .and_then(|_| file.write_all(&chunk))
                                     {
-                                        write_err =
-                                            Some(crate::offline_media::map_io_error(err));
+                                        write_err = Some(crate::offline_media::map_io_error(err));
                                         break;
                                     }
                                 }
@@ -1755,13 +1754,8 @@ impl DownloadManager {
         }
 
         self.set_state(media_id, DownloadState::Verifying);
-        self.store.commit_part(
-            media_id,
-            part_path,
-            total_bytes,
-            content_type,
-            automatic,
-        )
+        self.store
+            .commit_part(media_id, part_path, total_bytes, content_type, automatic)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2074,9 +2068,9 @@ fn clamp_and_merge_ranges(ranges: &mut Vec<(u64, u64)>, limit: u64) {
 }
 
 fn total_covered(ranges: &[(u64, u64)]) -> u64 {
-    ranges
-        .iter()
-        .fold(0u64, |acc, &(start, end)| acc.saturating_add(end.saturating_sub(start)))
+    ranges.iter().fold(0u64, |acc, &(start, end)| {
+        acc.saturating_add(end.saturating_sub(start))
+    })
 }
 
 fn contiguous_prefix(ranges: &[(u64, u64)]) -> u64 {
@@ -2136,9 +2130,7 @@ fn load_state(path: &Path) -> io::Result<BTreeMap<String, PersistedEntry>> {
 }
 
 fn validate_media_id(media_id: &str) -> Result<(), OfflineMediaError> {
-    if media_id.trim().is_empty()
-        || media_id.len() > 256
-        || media_id.chars().any(char::is_control)
+    if media_id.trim().is_empty() || media_id.len() > 256 || media_id.chars().any(char::is_control)
     {
         return Err(OfflineMediaError::InvalidId);
     }

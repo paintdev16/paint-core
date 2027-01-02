@@ -15,7 +15,8 @@ const PLAYER: &str = "https://www.youtube.com/youtubei/v1/player?prettyPrint=fal
 const PLAYER_ORIGIN: &str = "https://www.youtube.com";
 const USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
 const CLIENT_VERSION: &str = "1.02";
-const IOS_PRODUCER_UA: &str = "com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
+const IOS_PRODUCER_UA: &str =
+    "com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
 const IOS_PRODUCER_VERSION: &str = "0.147.945";
 const METADATA_LIMIT: usize = 4 * 1024 * 1024;
 const FULL_LIMIT: usize = 16 * 1024 * 1024;
@@ -37,8 +38,7 @@ static STREAM_CACHE: std::sync::Mutex<Vec<CachedStream>> = std::sync::Mutex::new
 /// Enabled once a progressive `VISIONOS` file is refused with HTTP 403 past 1 MiB
 /// (YouTube's PO-token cutoff experiment, matching `grapedjuice/aeri`'s `visionos_hls`).
 /// Scoped to the current session in memory, matching `grapedjuice/aeri/src/backend.rs`.
-static VISIONOS_HLS_MODE: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+static VISIONOS_HLS_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 const REFUSAL_TTL: Duration = Duration::from_secs(10 * 60);
 const MAX_REFUSAL_ENTRIES: usize = 256;
@@ -741,7 +741,10 @@ async fn send_visionos_once(
                 "VISIONOS[{context_label}] vid={video_id} timeout elapsed={}ms",
                 started.elapsed().as_millis()
             ));
-            return (Err(NativeSourceError::Timeout("la consulta del reproductor")), "?");
+            return (
+                Err(NativeSourceError::Timeout("la consulta del reproductor")),
+                "?",
+            );
         }
     };
     let ip = ip_family(resp.remote_addr());
@@ -913,9 +916,7 @@ async fn ask_visionos_player(
     Err(last_err)
 }
 
-async fn resolve_hls_playlist(
-    video_id: &str,
-) -> Result<(Client, ResolvedHls), NativeSourceError> {
+async fn resolve_hls_playlist(video_id: &str) -> Result<(Client, ResolvedHls), NativeSourceError> {
     let base_client = http_client().await?;
     let (client, player, _) = ask_visionos_player(&base_client, video_id, "hls").await?;
     let master_url = player["streamingData"]["hlsManifestUrl"]
@@ -929,23 +930,26 @@ async fn resolve_hls_playlist(
     let aac_140 = pick_original_audio_format(formats, 140);
     let track_id = aac_140.and_then(|f| f["audioTrack"]["id"].as_str());
     let bitrate_bps = aac_140
-        .and_then(|f| f["averageBitrate"].as_u64().or_else(|| f["bitrate"].as_u64()))
+        .and_then(|f| {
+            f["averageBitrate"]
+                .as_u64()
+                .or_else(|| f["bitrate"].as_u64())
+        })
         .and_then(|v| u32::try_from(v).ok());
     let loudness_db = aac_140.and_then(|f| extract_loudness_db(&player, f));
 
     let master_text = fetch_hls_text(&client, master_url).await?;
-    let (media_url, transport_stream) =
-        match hls_audio_playlist_url(&master_text, "234", track_id)
-            .and_then(|raw| valid_audio_url(&raw))
-        {
-            Some(url) => (url, false),
-            None => (
-                hls_muxed_playlist_url(&master_text)
-                    .and_then(|raw| valid_audio_url(&raw))
-                    .ok_or(NativeSourceError::NoAac)?,
-                true,
-            ),
-        };
+    let (media_url, transport_stream) = match hls_audio_playlist_url(&master_text, "234", track_id)
+        .and_then(|raw| valid_audio_url(&raw))
+    {
+        Some(url) => (url, false),
+        None => (
+            hls_muxed_playlist_url(&master_text)
+                .and_then(|raw| valid_audio_url(&raw))
+                .ok_or(NativeSourceError::NoAac)?,
+            true,
+        ),
+    };
     let media_text = fetch_hls_text(&client, media_url.clone()).await?;
     let parsed = crate::hls_audio::parse_media_playlist(&media_text);
     if parsed.segments.is_empty() {
@@ -1420,7 +1424,9 @@ async fn resolve_ios_producer_format(
         serde_json::from_slice(&metadata).map_err(|_| NativeSourceError::InvalidPlayerResponse)?;
     let res = select_format_with_limit(&player, quality, Some(AudioCodec::Aac), max_length);
     if res.is_err() {
-        let p_status = player["playabilityStatus"]["status"].as_str().unwrap_or("?");
+        let p_status = player["playabilityStatus"]["status"]
+            .as_str()
+            .unwrap_or("?");
         let reason = player["playabilityStatus"]["reason"].as_str().unwrap_or("");
         crate::android_diag(&format!(
             "IOS_PRODUCER vid={video_id} status={p_status} reason=\"{}\" ip={ip} elapsed={elapsed_ms}ms",
@@ -1456,7 +1462,9 @@ async fn resolve_format_with_limit(
     // visitorData. Errors are surfaced directly without masking behind VISIONOS.
     if let Some(auth_client) = auth {
         if matches!(
-            auth_client.rotate_cookies_endpoint(&base_client, false).await,
+            auth_client
+                .rotate_cookies_endpoint(&base_client, false)
+                .await,
             Err(crate::AuthenticatedError::Rejected)
         ) {
             return Err(NativeSourceError::LoginRequired);
@@ -2521,7 +2529,10 @@ mod tests {
             extract_visitor_data(r#"var x={"VISITOR_DATA":"Cgt123_abc%3D"};"#).as_deref(),
             Some("Cgt123_abc%3D")
         );
-        assert_eq!(extract_visitor_data(r#"{"VISITOR_DATA":"has space"}"#), None);
+        assert_eq!(
+            extract_visitor_data(r#"{"VISITOR_DATA":"has space"}"#),
+            None
+        );
         assert_eq!(extract_visitor_data(r#"{"VISITOR_DATA":""}"#), None);
     }
 

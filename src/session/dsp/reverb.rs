@@ -184,7 +184,8 @@ impl Plate {
         let drift = (DRIFT as f64 * scale) as f32;
         let spare = drift.ceil() as usize + 2;
         let pre_len = (MAX_PRE_MS / 1000.0 * rate).ceil() as usize + 2;
-        let diffusers = std::array::from_fn(|i| Diffuser::new(scaled(DIFFUSERS[i].0), 0, DIFFUSERS[i].1));
+        let diffusers =
+            std::array::from_fn(|i| Diffuser::new(scaled(DIFFUSERS[i].0), 0, DIFFUSERS[i].1));
         let ap1 = std::array::from_fn(|h| Diffuser::new(scaled(HALVES[h][0]) + spare, spare, 0.7));
         let d1 = std::array::from_fn(|h| Line::new(scaled(HALVES[h][1]), 0));
         let ap2 = std::array::from_fn(|h| Diffuser::new(scaled(HALVES[h][2]), 0, 0.5));

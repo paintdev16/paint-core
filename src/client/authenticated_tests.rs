@@ -836,7 +836,7 @@ async fn sign_player_request_matches_origin_x_origin_and_sapisidhash() {
 
 #[tokio::test]
 async fn home_feed_page_chains_one_continuation_when_initial_page_is_sparse_and_falls_back_on_error()
-{
+ {
     fn shelf(title: &str, video_id: &str) -> serde_json::Value {
         json!({
             "musicCarouselShelfRenderer": {

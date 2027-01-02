@@ -61,10 +61,7 @@ pub(crate) fn extract_external_podcast_feed(resp: &Value) -> Option<(Url, Option
 
 /// Returns whether the signed-in account has YouTube or YouTube Music Premium.
 /// Results are cached per unique `AuthenticatedClient` session ID for 30 minutes.
-pub(crate) async fn has_premium(
-    client: &Client,
-    auth: &crate::AuthenticatedClient,
-) -> bool {
+pub(crate) async fn has_premium(client: &Client, auth: &crate::AuthenticatedClient) -> bool {
     let key = auth.session_uid();
     {
         let mut cache = PREMIUM_CACHE.lock().unwrap_or_else(|e| e.into_inner());
@@ -74,8 +71,12 @@ pub(crate) async fn has_premium(
         }
     }
     let started = Instant::now();
-    let (yt, ytm) = tokio::join!(check_youtube_premium(client, auth), check_music_premium(client, auth));
-    let is_premium = yt.as_ref().copied().unwrap_or(false) || ytm.as_ref().copied().unwrap_or(false);
+    let (yt, ytm) = tokio::join!(
+        check_youtube_premium(client, auth),
+        check_music_premium(client, auth)
+    );
+    let is_premium =
+        yt.as_ref().copied().unwrap_or(false) || ytm.as_ref().copied().unwrap_or(false);
     crate::android_diag(&format!(
         "has_premium result={is_premium} yt={} ytm={} elapsed={}ms",
         yt.is_ok(),
@@ -137,7 +138,9 @@ async fn check_music_premium(
         }
     });
     let req = client
-        .post(format!("{MUSIC_ORIGIN}/youtubei/v1/account/account_menu?prettyPrint=false"))
+        .post(format!(
+            "{MUSIC_ORIGIN}/youtubei/v1/account/account_menu?prettyPrint=false"
+        ))
         .header("X-YouTube-Client-Name", "67")
         .header("X-YouTube-Client-Version", WEB_MUSIC_VERSION);
     let req = auth
@@ -214,16 +217,13 @@ pub(crate) async fn resolve_stream(
 ) -> Result<SolvedStream, NativeSourceError> {
     let started = Instant::now();
     let solver = global_solver();
-    let player = solver
-        .player(client, Script::Web)
-        .await
-        .map_err(|err| {
-            crate::android_diag(&format!(
-                "WEB_REMIX vid={video_id} Script::Web prepare failed: {}",
-                crate::native_source::sanitize_diag(&err.to_string())
-            ));
-            NativeSourceError::InvalidPlayerResponse
-        })?;
+    let player = solver.player(client, Script::Web).await.map_err(|err| {
+        crate::android_diag(&format!(
+            "WEB_REMIX vid={video_id} Script::Web prepare failed: {}",
+            crate::native_source::sanitize_diag(&err.to_string())
+        ));
+        NativeSourceError::InvalidPlayerResponse
+    })?;
     let body = json!({
         "context": {
             "client": {"clientName": "WEB_REMIX", "clientVersion": WEB_MUSIC_VERSION, "hl": "en", "gl": "US"}
@@ -239,7 +239,9 @@ pub(crate) async fn resolve_stream(
         "racyCheckOk": true
     });
     let req = client
-        .post(format!("{MUSIC_ORIGIN}/youtubei/v1/player?prettyPrint=false"))
+        .post(format!(
+            "{MUSIC_ORIGIN}/youtubei/v1/player?prettyPrint=false"
+        ))
         .header("X-YouTube-Client-Name", "67")
         .header("X-YouTube-Client-Version", WEB_MUSIC_VERSION);
     let req = auth
@@ -266,7 +268,9 @@ pub(crate) async fn resolve_stream(
     match payload["playabilityStatus"]["status"].as_str() {
         Some("OK") => {}
         Some("LOGIN_REQUIRED") => {
-            let reason = payload["playabilityStatus"]["reason"].as_str().unwrap_or("");
+            let reason = payload["playabilityStatus"]["reason"]
+                .as_str()
+                .unwrap_or("");
             crate::android_diag(&format!(
                 "WEB_REMIX vid={video_id} status=LOGIN_REQUIRED reason=\"{}\" ip={ip} elapsed={}ms",
                 crate::native_source::sanitize_diag(reason),
@@ -275,7 +279,9 @@ pub(crate) async fn resolve_stream(
             return Err(NativeSourceError::LoginRequired);
         }
         Some(other) => {
-            let reason = payload["playabilityStatus"]["reason"].as_str().unwrap_or("");
+            let reason = payload["playabilityStatus"]["reason"]
+                .as_str()
+                .unwrap_or("");
             crate::android_diag(&format!(
                 "WEB_REMIX vid={video_id} status={other} reason=\"{}\" ip={ip} elapsed={}ms",
                 crate::native_source::sanitize_diag(reason),
@@ -407,8 +413,14 @@ mod tests {
                 }]
             })
         };
-        assert_eq!(music_premium_in_menu(&build("MONETIZATION_ON", "SPmemberships")), Some(true));
-        assert_eq!(music_premium_in_menu(&build("UNLIMITED", "SPunlimited")), Some(false));
+        assert_eq!(
+            music_premium_in_menu(&build("MONETIZATION_ON", "SPmemberships")),
+            Some(true)
+        );
+        assert_eq!(
+            music_premium_in_menu(&build("UNLIMITED", "SPunlimited")),
+            Some(false)
+        );
     }
 
     #[test]

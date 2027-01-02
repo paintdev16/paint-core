@@ -148,7 +148,9 @@ fn is_disallowed_ip(ip: IpAddr) -> bool {
             v6.is_unspecified()
                 || v6.is_multicast()
                 || v6.is_unicast_link_local()
-                || v6.to_ipv4_mapped().is_some_and(|m| is_disallowed_ip(IpAddr::V4(m)))
+                || v6
+                    .to_ipv4_mapped()
+                    .is_some_and(|m| is_disallowed_ip(IpAddr::V4(m)))
         }
     }
 }
@@ -159,7 +161,9 @@ fn is_private_or_loopback(ip: IpAddr) -> bool {
         IpAddr::V6(v6) => {
             v6.is_loopback()
                 || v6.is_unique_local()
-                || v6.to_ipv4_mapped().is_some_and(|m| is_private_or_loopback(IpAddr::V4(m)))
+                || v6
+                    .to_ipv4_mapped()
+                    .is_some_and(|m| is_private_or_loopback(IpAddr::V4(m)))
         }
     }
 }
@@ -289,7 +293,10 @@ fn is_ip_allowed(ip: IpAddr, allow_local: bool) -> bool {
     allow_local || !local
 }
 
-fn filter_resolved_ips(addrs: impl IntoIterator<Item = SocketAddr>, allow_local: bool) -> Vec<SocketAddr> {
+fn filter_resolved_ips(
+    addrs: impl IntoIterator<Item = SocketAddr>,
+    allow_local: bool,
+) -> Vec<SocketAddr> {
     addrs
         .into_iter()
         .filter(|addr| is_ip_allowed(addr.ip(), allow_local))
@@ -312,7 +319,8 @@ impl Resolve for SafeDnsResolver {
                     return Err(Box::new(io::Error::new(
                         io::ErrorKind::PermissionDenied,
                         "dirección de red no permitida",
-                    )) as Box<dyn std::error::Error + Send + Sync>);
+                    ))
+                        as Box<dyn std::error::Error + Send + Sync>);
                 }
                 let addrs: Addrs = Box::new(std::iter::once(SocketAddr::new(ip, 0)));
                 return Ok(addrs);
@@ -321,7 +329,8 @@ impl Resolve for SafeDnsResolver {
                 return Err(Box::new(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     "host local no permitido para una fuente externa",
-                )) as Box<dyn std::error::Error + Send + Sync>);
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>);
             }
             let resolved = tokio::net::lookup_host((trimmed, 0))
                 .await
@@ -331,7 +340,8 @@ impl Resolve for SafeDnsResolver {
                 return Err(Box::new(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     "el dominio resolvió únicamente direcciones no permitidas",
-                )) as Box<dyn std::error::Error + Send + Sync>);
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>);
             }
             let addrs: Addrs = Box::new(allowed.into_iter());
             Ok(addrs)
@@ -368,7 +378,13 @@ fn sanitize_source_id(raw: &str, fallback_host: &str) -> String {
     }
     fallback_host
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
         .collect::<String>()
         .trim_matches('-')
         .chars()
@@ -387,8 +403,11 @@ pub async fn probe_manifest(raw_url: &str) -> Result<ProbedManifest, String> {
         return Err("la URL de la fuente no cumple la política de red segura".into());
     }
     let host = base.host_str().unwrap_or_default().to_owned();
-    let manifest_url = Url::parse(&format!("{}/manifest.json", base.as_str().trim_end_matches('/')))
-        .map_err(|_| "URL de manifest inválida".to_owned())?;
+    let manifest_url = Url::parse(&format!(
+        "{}/manifest.json",
+        base.as_str().trim_end_matches('/')
+    ))
+    .map_err(|_| "URL de manifest inválida".to_owned())?;
     let client = build_client(local)?;
     let manifest = get_json_bounded(&client, manifest_url, local)
         .await
@@ -400,10 +419,7 @@ pub async fn probe_manifest(raw_url: &str) -> Result<ProbedManifest, String> {
         .filter(|s| !s.is_empty())
         .map(|s| s.chars().take(64).collect::<String>())
         .unwrap_or_else(|| host.clone());
-    let raw_id = manifest
-        .get("id")
-        .and_then(Value::as_str)
-        .unwrap_or(&name);
+    let raw_id = manifest.get("id").and_then(Value::as_str).unwrap_or(&name);
     let id = sanitize_source_id(raw_id, &host);
     if id.is_empty() {
         return Err("el manifiesto no tiene un identificador válido".into());
@@ -538,7 +554,8 @@ pub(crate) async fn find_stream_for_track(track: &Track) -> Option<FoundUserStre
         let Ok(client) = build_client(local) else {
             continue;
         };
-        let Ok(mut search_url) = Url::parse(&format!("{}/search", source.url.trim_end_matches('/')))
+        let Ok(mut search_url) =
+            Url::parse(&format!("{}/search", source.url.trim_end_matches('/')))
         else {
             continue;
         };
@@ -578,9 +595,11 @@ pub(crate) async fn find_stream_for_track(track: &Track) -> Option<FoundUserStre
             .take(MAX_CANDIDATES)
             .collect();
         for (cand_id, dur) in candidates {
-            let Ok(stream_url) =
-                Url::parse(&format!("{}/stream/{}", source.url.trim_end_matches('/'), cand_id))
-            else {
+            let Ok(stream_url) = Url::parse(&format!(
+                "{}/stream/{}",
+                source.url.trim_end_matches('/'),
+                cand_id
+            )) else {
                 continue;
             };
             let Ok(info) = get_json_bounded(&client, stream_url, local).await else {
@@ -600,24 +619,18 @@ pub(crate) async fn find_stream_for_track(track: &Track) -> Option<FoundUserStre
                 .and_then(Value::as_str)
                 .is_some_and(|m| m.eq_ignore_ascii_case("dash"));
             if is_dash {
-                let Ok(mpd_bytes) = crate::dash_audio::fetch_bounded(
-                    &client,
-                    target_url.clone(),
-                    BODY_CAP,
-                    local,
-                )
-                .await
+                let Ok(mpd_bytes) =
+                    crate::dash_audio::fetch_bounded(&client, target_url.clone(), BODY_CAP, local)
+                        .await
                 else {
                     continue;
                 };
                 let Ok(mpd_xml) = String::from_utf8(mpd_bytes) else {
                     continue;
                 };
-                let Ok(manifest) = crate::dash_audio::parse_manifest(
-                    &mpd_xml,
-                    &target_url,
-                    &|u| may_fetch_url(u, local),
-                ) else {
+                let Ok(manifest) = crate::dash_audio::parse_manifest(&mpd_xml, &target_url, &|u| {
+                    may_fetch_url(u, local)
+                }) else {
                     continue;
                 };
                 let Ok(init_bytes) = crate::dash_audio::fetch_bounded(
@@ -681,20 +694,56 @@ mod tests {
     #[test]
     fn enforces_ssrf_url_policy() {
         // Internet source: https public allowed; loopback/private/http/link-local/creds denied.
-        assert!(may_fetch_url(&Url::parse("https://cdn.example.com/a.flac").unwrap(), false));
-        assert!(!may_fetch_url(&Url::parse("http://cdn.example.com/a.flac").unwrap(), false));
-        assert!(!may_fetch_url(&Url::parse("https://127.0.0.1/a.flac").unwrap(), false));
-        assert!(!may_fetch_url(&Url::parse("https://192.168.1.5/a.flac").unwrap(), false));
-        assert!(!may_fetch_url(&Url::parse("https://foo.local/a.flac").unwrap(), false));
-        assert!(!may_fetch_url(&Url::parse("https://user:pass@cdn.example.com/a").unwrap(), false));
+        assert!(may_fetch_url(
+            &Url::parse("https://cdn.example.com/a.flac").unwrap(),
+            false
+        ));
+        assert!(!may_fetch_url(
+            &Url::parse("http://cdn.example.com/a.flac").unwrap(),
+            false
+        ));
+        assert!(!may_fetch_url(
+            &Url::parse("https://127.0.0.1/a.flac").unwrap(),
+            false
+        ));
+        assert!(!may_fetch_url(
+            &Url::parse("https://192.168.1.5/a.flac").unwrap(),
+            false
+        ));
+        assert!(!may_fetch_url(
+            &Url::parse("https://foo.local/a.flac").unwrap(),
+            false
+        ));
+        assert!(!may_fetch_url(
+            &Url::parse("https://user:pass@cdn.example.com/a").unwrap(),
+            false
+        ));
 
         // Local source: http private/loopback/.local allowed; link-local & http public denied.
-        assert!(may_fetch_url(&Url::parse("http://127.0.0.1:8080/a.flac").unwrap(), true));
-        assert!(may_fetch_url(&Url::parse("http://192.168.1.20/a.flac").unwrap(), true));
-        assert!(may_fetch_url(&Url::parse("http://nas.local/a.flac").unwrap(), true));
-        assert!(!may_fetch_url(&Url::parse("http://169.254.169.254/latest").unwrap(), true));
-        assert!(!may_fetch_url(&Url::parse("http://cdn.example.com/a.flac").unwrap(), true));
-        assert!(!may_fetch_url(&Url::parse("file:///etc/passwd").unwrap(), true));
+        assert!(may_fetch_url(
+            &Url::parse("http://127.0.0.1:8080/a.flac").unwrap(),
+            true
+        ));
+        assert!(may_fetch_url(
+            &Url::parse("http://192.168.1.20/a.flac").unwrap(),
+            true
+        ));
+        assert!(may_fetch_url(
+            &Url::parse("http://nas.local/a.flac").unwrap(),
+            true
+        ));
+        assert!(!may_fetch_url(
+            &Url::parse("http://169.254.169.254/latest").unwrap(),
+            true
+        ));
+        assert!(!may_fetch_url(
+            &Url::parse("http://cdn.example.com/a.flac").unwrap(),
+            true
+        ));
+        assert!(!may_fetch_url(
+            &Url::parse("file:///etc/passwd").unwrap(),
+            true
+        ));
     }
 
     #[test]
@@ -708,10 +757,30 @@ mod tests {
             thumbnails: Vec::new(),
             suggestion_details: None,
         };
-        assert!(matches_track(&track, "never gonna give you up!", "Rick Astley", Some(214)));
-        assert!(!matches_track(&track, "Never Gonna Give You Up", "Rick Astley", Some(240)));
-        assert!(!matches_track(&track, "Other Song", "Rick Astley", Some(213)));
-        assert!(!matches_track(&track, "Never Gonna Give You Up", "Cover Band", Some(213)));
+        assert!(matches_track(
+            &track,
+            "never gonna give you up!",
+            "Rick Astley",
+            Some(214)
+        ));
+        assert!(!matches_track(
+            &track,
+            "Never Gonna Give You Up",
+            "Rick Astley",
+            Some(240)
+        ));
+        assert!(!matches_track(
+            &track,
+            "Other Song",
+            "Rick Astley",
+            Some(213)
+        ));
+        assert!(!matches_track(
+            &track,
+            "Never Gonna Give You Up",
+            "Cover Band",
+            Some(213)
+        ));
     }
 
     #[test]
@@ -722,7 +791,8 @@ mod tests {
         let link_local = SocketAddr::new(IpAddr::from([169, 254, 169, 254]), 80);
         let v6_loopback = SocketAddr::new("::1".parse().unwrap(), 443);
 
-        let internet = filter_resolved_ips([public, loopback, private, link_local, v6_loopback], false);
+        let internet =
+            filter_resolved_ips([public, loopback, private, link_local, v6_loopback], false);
         assert_eq!(internet, vec![public]);
 
         let local = filter_resolved_ips([public, loopback, private, link_local, v6_loopback], true);

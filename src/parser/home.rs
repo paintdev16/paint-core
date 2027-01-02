@@ -150,8 +150,7 @@ fn parse_navigation(header: &Value, shelf: &Value) -> Option<HomeSectionNavigati
     } else {
         &shelf["endpoint"]["browseEndpoint"]
     };
-    let watch_endpoint = if more_button["navigationEndpoint"]["watchPlaylistEndpoint"].is_object()
-    {
+    let watch_endpoint = if more_button["navigationEndpoint"]["watchPlaylistEndpoint"].is_object() {
         &more_button["navigationEndpoint"]["watchPlaylistEndpoint"]
     } else {
         &header["moreContentButton"]["buttonRenderer"]["command"]["watchPlaylistEndpoint"]
@@ -202,7 +201,8 @@ fn parse_rich_section(item: &Value, index: usize) -> Option<HomeFeedSection> {
         let thumbnail = super::parse_thumbnails(&card["thumbnail"])
             .into_iter()
             .next();
-        let navigation = parse_navigation(&card["header"]["musicCardShelfHeaderBasicRenderer"], card);
+        let navigation =
+            parse_navigation(&card["header"]["musicCardShelfHeaderBasicRenderer"], card);
         let items: Vec<HomeFeedItem> = rows.iter().map(HomeFeedItem::from).collect();
         let presentation = HomeSectionPresentation::FeaturedCard;
         let kind = classify_section(
@@ -276,12 +276,13 @@ fn parse_rich_section(item: &Value, index: usize) -> Option<HomeFeedSection> {
     };
     let thumbnail_node = &header["thumbnail"]["musicThumbnailRenderer"];
     let title = section_title(shelf);
-    let subtitle = super::joined_text(&header["strapline"])
-        .or_else(|| super::joined_text(&shelf["subtitle"]));
+    let subtitle =
+        super::joined_text(&header["strapline"]).or_else(|| super::joined_text(&shelf["subtitle"]));
     let thumbnail = super::parse_thumbnails(&header["thumbnail"])
         .into_iter()
         .next();
-    let own = super::browse_page_type(&thumbnail_node["onTap"]) == Some("MUSIC_PAGE_TYPE_USER_CHANNEL");
+    let own =
+        super::browse_page_type(&thumbnail_node["onTap"]) == Some("MUSIC_PAGE_TYPE_USER_CHANNEL");
     let items_per_column = shelf["numItemsPerColumn"]
         .as_str()
         .and_then(|value| value.parse().ok())

@@ -11,8 +11,7 @@ use serde_json::{Value, json};
 
 const YOUTUBE: &str = "https://www.youtube.com";
 const WEB_CLIENT_VERSION: &str = "2.20251120.01.00";
-const WEB_USER_AGENT: &str =
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
+const WEB_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const KEEP_SLOPE: f32 = 0.15;
 const PEAK_MIN: f32 = 0.03;
@@ -99,7 +98,11 @@ pub async fn fetch_watch_info(http: &Client, video_id: &str) -> Result<WatchInfo
         return Err(format!("HTTP {}", resp.status()));
     }
     let mut bytes = Vec::new();
-    while let Some(chunk) = resp.chunk().await.map_err(|e| e.without_url().to_string())? {
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| e.without_url().to_string())?
+    {
         if bytes.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
             return Err("respuesta heatmap demasiado grande".into());
         }
@@ -125,9 +128,8 @@ fn find<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
 }
 
 fn parse_likes(v: &Value) -> Option<u64> {
-    let button = &find(v, "segmentedLikeDislikeButtonViewModel")?["likeButtonViewModel"]
-        ["likeButtonViewModel"]["toggleButtonViewModel"]["toggleButtonViewModel"]
-        ["defaultButtonViewModel"]["buttonViewModel"];
+    let button = &find(v, "segmentedLikeDislikeButtonViewModel")?["likeButtonViewModel"]["likeButtonViewModel"]
+        ["toggleButtonViewModel"]["toggleButtonViewModel"]["defaultButtonViewModel"]["buttonViewModel"];
     if let Some(exact) = button["accessibilityText"].as_str().and_then(|s| {
         let digits: String = s
             .chars()
@@ -164,7 +166,10 @@ fn parse_heatmap(v: &Value) -> Option<Heatmap> {
         .iter()
         .map(|m| &m["payload"]["macroMarkersListEntity"]["markersList"])
         .find(|l| l["markerType"] == "MARKER_TYPE_HEATMAP")?;
-    let num = |val: &Value| val.as_f64().or_else(|| val.as_str().and_then(|s| s.parse().ok()));
+    let num = |val: &Value| {
+        val.as_f64()
+            .or_else(|| val.as_str().and_then(|s| s.parse().ok()))
+    };
     let markers = list["markers"].as_array()?;
     let raw: Vec<f32> = markers
         .iter()
@@ -189,7 +194,11 @@ fn shape_heatmap(raw: &[f32], secs: f32) -> Option<Heatmap> {
         .collect();
     let base = falling_fit(&y);
     let over: Vec<f32> = y.iter().zip(&base).map(|(a, b)| a - b).collect();
-    let mixed: Vec<f32> = over.iter().zip(&y).map(|(o, a)| o + KEEP_SLOPE * a).collect();
+    let mixed: Vec<f32> = over
+        .iter()
+        .zip(&y)
+        .map(|(o, a)| o + KEEP_SLOPE * a)
+        .collect();
     let (lo, hi) = mixed
         .iter()
         .fold((f32::MAX, f32::MIN), |(lo, hi), &v| (lo.min(v), hi.max(v)));

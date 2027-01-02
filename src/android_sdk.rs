@@ -629,7 +629,11 @@ impl AndroidSdk {
                 cache.collections.clone(),
                 cache.related_tracks.clone(),
                 cache.previous_ids.clone(),
-                cache.recently_evicted_ids.iter().cloned().collect::<Vec<_>>(),
+                cache
+                    .recently_evicted_ids
+                    .iter()
+                    .cloned()
+                    .collect::<Vec<_>>(),
                 cache.pinned_ids.clone(),
             )
         };
@@ -784,8 +788,7 @@ impl AndroidSdk {
                 );
                 for page in [r1, r2, r3, r4].into_iter().flatten() {
                     for track in page.tracks {
-                        if !track.video_id.is_empty()
-                            && seen_related.insert(track.video_id.clone())
+                        if !track.video_id.is_empty() && seen_related.insert(track.video_id.clone())
                         {
                             related.push(track);
                         }
@@ -850,11 +853,7 @@ impl AndroidSdk {
             }
             if force_refresh || seed > 0 {
                 cache.refresh_seq = cache.refresh_seq.wrapping_add(1).max(1);
-                if seed > 0 {
-                    seed
-                } else {
-                    cache.refresh_seq
-                }
+                if seed > 0 { seed } else { cache.refresh_seq }
             } else {
                 cache.refresh_seq
             }
@@ -1210,7 +1209,10 @@ async fn report_history_events(
             Ok(PlaybackServiceEvent::Started(entry)) => {
                 let active_gen = advance_history_generation(&gen_tx);
                 if !crate::is_youtube_video_id(&entry.video_id) {
-                    log_history(&format!("skip non_yt id={} vid={}", entry.id, entry.video_id));
+                    log_history(&format!(
+                        "skip non_yt id={} vid={}",
+                        entry.id, entry.video_id
+                    ));
                     continue;
                 }
                 let is_local_current = {
@@ -1357,7 +1359,9 @@ async fn report_single_play(
             }
         }
         Err(err) => {
-            log_history(&format!("play_start err vid={video_id} sts={sts:?} err={err}"));
+            log_history(&format!(
+                "play_start err vid={video_id} sts={sts:?} err={err}"
+            ));
             return;
         }
     };
@@ -2655,7 +2659,10 @@ pub unsafe extern "system" fn Java_com_paintcore_NativeBridge_nativeConfigureUse
             let trimmed = src.url.trim().trim_end_matches('/');
             let normalized = trimmed.strip_suffix("/manifest.json").unwrap_or(trimmed);
             if !crate::user_sources::is_source_url_allowed(normalized) {
-                return err_json("invalid_arg", "una fuente no cumple la política de red segura");
+                return err_json(
+                    "invalid_arg",
+                    "una fuente no cumple la política de red segura",
+                );
             }
             src.url = normalized.to_owned();
         }
@@ -3283,7 +3290,10 @@ pub unsafe extern "system" fn Java_com_paintcore_NativeBridge_nativeSwitchChanne
             }
             let active = sdk.auth.lock().unwrap_or_else(PoisonError::into_inner);
             let Some(account) = active.as_ref() else {
-                return err_json("session_anonymous", "la operación requiere una sesión activa");
+                return err_json(
+                    "session_anonymous",
+                    "la operación requiere una sesión activa",
+                );
             };
             (
                 Arc::clone(&account.client),
@@ -3300,8 +3310,7 @@ pub unsafe extern "system" fn Java_com_paintcore_NativeBridge_nativeSwitchChanne
         };
         sdk.cursors.clear();
         sdk.home_cache.clear();
-        *sdk
-            .speed_dial_cache
+        *sdk.speed_dial_cache
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = SpeedDialPoolCache::default();
         *sdk.auth.lock().unwrap_or_else(PoisonError::into_inner) = Some(ActiveAccount {
@@ -3447,9 +3456,9 @@ pub unsafe extern "system" fn Java_com_paintcore_NativeBridge_nativeAuthenticate
             .block_on(auth.home_feed_page(params_str.as_deref(), None))
         {
             Ok(page) => {
-                let _ = sdk
-                    .home_cache
-                    .finish_request(&token, page.clone(), std::time::Instant::now());
+                let _ =
+                    sdk.home_cache
+                        .finish_request(&token, page.clone(), std::time::Instant::now());
                 ok_json(serialize_home_feed_page(&compose(&page)))
             }
             Err(e) => {
@@ -4236,12 +4245,7 @@ pub unsafe extern "system" fn Java_com_paintcore_NativeBridge_nativeLyricsWithFa
             .unwrap_or_else(PoisonError::into_inner)
             .get(&video_id);
         let client = Arc::clone(&sdk.client);
-        let result = sdk.runtime.block_on(async move {
-            let better = crate::BetterLyricsProvider(&client);
-            let lrclib = crate::LrclibLyricsProvider(&client);
-            let ytm = crate::YtMusicLyricsProvider(&client);
-            crate::lyrics_with_fallback(&track, &[&better, &lrclib, &ytm]).await
-        });
+        let result = sdk.runtime.block_on(client.lyrics_best(&track));
         match result {
             Ok(Some(mut lyrics)) => {
                 if offset_ms != 0 {
@@ -4380,10 +4384,8 @@ pub unsafe extern "system" fn Java_com_paintcore_NativeBridge_nativeOpenOfflineS
                 *sdk.offline_store
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&store));
-                let manager = crate::DownloadManager::open(
-                    store,
-                    crate::DownloadManagerConfig::default(),
-                );
+                let manager =
+                    crate::DownloadManager::open(store, crate::DownloadManagerConfig::default());
                 if let Ok(dm) = manager {
                     let current_auth = sdk
                         .auth
@@ -4415,7 +4417,9 @@ pub unsafe extern "system" fn Java_com_paintcore_NativeBridge_nativeOpenOfflineS
     unsafe { write_jstring(env, &json) }
 }
 
-fn active_download_manager(sdk: &AndroidSdk) -> Result<Arc<crate::DownloadManager>, (&'static str, String)> {
+fn active_download_manager(
+    sdk: &AndroidSdk,
+) -> Result<Arc<crate::DownloadManager>, (&'static str, String)> {
     sdk.download_manager
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -4757,7 +4761,11 @@ mod tests {
 
         let next = advance_history_generation(&tx);
         assert_ne!(finished, next);
-        assert_eq!(*tx.subscribe().borrow(), next, "a new play must survive a gap");
+        assert_eq!(
+            *tx.subscribe().borrow(),
+            next,
+            "a new play must survive a gap"
+        );
     }
 
     #[test]
@@ -4808,8 +4816,10 @@ mod tests {
 
     #[test]
     fn serializes_featured_result_sections_and_subtitles() {
-        let featured_track = build_local_track("Ob9dl7Sy2Cg", "Pégate más".into(), "Dyland & Lenny".into());
-        let related_track = build_local_track("4p4_xfrpjF0", "Remix".into(), "Dyland & Lenny".into());
+        let featured_track =
+            build_local_track("Ob9dl7Sy2Cg", "Pégate más".into(), "Dyland & Lenny".into());
+        let related_track =
+            build_local_track("4p4_xfrpjF0", "Remix".into(), "Dyland & Lenny".into());
         let row_track = build_local_track("BtprzsSbQZ0", "Pégate Más".into(), "Lenny".into());
         let page = crate::CatalogSearchPage {
             hits: vec![
@@ -4851,7 +4861,10 @@ mod tests {
         );
         assert_eq!(encoded["featured"]["relatedTitle"], "Más de YouTube");
         assert_eq!(encoded["featured"]["related"][0]["id"], "4p4_xfrpjF0");
-        assert_eq!(encoded["sections"][0]["items"][0]["subtitle"], "Canción • Lenny");
+        assert_eq!(
+            encoded["sections"][0]["items"][0]["subtitle"],
+            "Canción • Lenny"
+        );
     }
 
     fn test_sdk() -> AndroidSdk {

@@ -66,7 +66,9 @@ pub(crate) fn offset_range_to_hls(
     at: Duration,
 ) -> Result<f64, Unsure> {
     if range.is_evicted() {
-        return Err(Unsure::Here("el stream actual no conserva este tramo en memoria"));
+        return Err(Unsure::Here(
+            "el stream actual no conserva este tramo en memoria",
+        ));
     }
     let old_reader = range.in_memory_reader();
     let old_decoder = rodio::Decoder::new(old_reader)
@@ -120,11 +122,12 @@ where
 
 /// Finds how many seconds later `old` occurs inside `new` (`new` covers `old` ± `SPAN`).
 pub(crate) fn offset_of(old: &Clip, new: &Clip) -> Result<f64, Unsure> {
-    let rms = (old.samples.iter().map(|s| s * s).sum::<f32>()
-        / old.samples.len().max(1) as f32)
-        .sqrt();
+    let rms =
+        (old.samples.iter().map(|s| s * s).sum::<f32>() / old.samples.len().max(1) as f32).sqrt();
     if !rms.is_finite() {
-        return Err(Unsure::Never("el stream actual no decodifica a audio válido"));
+        return Err(Unsure::Never(
+            "el stream actual no decodifica a audio válido",
+        ));
     }
     if rms < QUIET {
         return Err(Unsure::Here("el audio está demasiado bajo aquí"));
@@ -146,7 +149,8 @@ pub(crate) fn offset_of(old: &Clip, new: &Clip) -> Result<f64, Unsure> {
     let offset_at = |k: usize| new.start + k as f64 * STEP - old.start;
     let apart = (APART / STEP).round() as usize;
     let is_peak = |k: usize| {
-        (k == 0 || rough[k - 1] <= rough[k]) && rough.get(k + 1).is_none_or(|&next| next <= rough[k])
+        (k == 0 || rough[k - 1] <= rough[k])
+            && rough.get(k + 1).is_none_or(|&next| next <= rough[k])
     };
     let best_of = |among: &dyn Fn(usize) -> bool| -> Result<(usize, f32), &'static str> {
         let (best, r) = (0..rough.len())
@@ -157,9 +161,9 @@ pub(crate) fn offset_of(old: &Clip, new: &Clip) -> Result<f64, Unsure> {
         if r < ALIKE {
             return Err("no suena parecido al stream actual");
         }
-        if (0..rough.len()).any(|k| {
-            among(k) && k.abs_diff(best) > apart && is_peak(k) && rough[k] >= AS_GOOD * r
-        }) {
+        if (0..rough.len())
+            .any(|k| among(k) && k.abs_diff(best) > apart && is_peak(k) && rough[k] >= AS_GOOD * r)
+        {
             return Err("la música se repite aquí");
         }
         Ok((best, r))
@@ -339,7 +343,10 @@ mod tests {
         ] {
             let (old, new) = both(20.0, late, level, rate);
             let found = offset_of(&old, &new).expect("should align");
-            assert!((found - late).abs() < 0.001, "{late} at {rate}Hz lv={level}: {found}");
+            assert!(
+                (found - late).abs() < 0.001,
+                "{late} at {rate}Hz lv={level}: {found}"
+            );
         }
     }
 
@@ -373,8 +380,18 @@ mod tests {
         };
         assert!(matches!(offset_of(&quiet, &new), Err(Unsure::Here(_))));
 
-        let held = clip_of(|t| (std::f64::consts::TAU * 440.0 * t).sin() as f32 * 0.4, 48_000, 20.0, 4.0);
-        let held_too = clip_of(|t| (std::f64::consts::TAU * 440.0 * t).sin() as f32 * 0.4, 48_000, 16.5, 11.0);
+        let held = clip_of(
+            |t| (std::f64::consts::TAU * 440.0 * t).sin() as f32 * 0.4,
+            48_000,
+            20.0,
+            4.0,
+        );
+        let held_too = clip_of(
+            |t| (std::f64::consts::TAU * 440.0 * t).sin() as f32 * 0.4,
+            48_000,
+            16.5,
+            11.0,
+        );
         assert!(matches!(offset_of(&held, &held_too), Err(Unsure::Here(_))));
 
         let bar = Tune::new(3, 1.0);

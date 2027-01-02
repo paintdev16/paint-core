@@ -84,9 +84,7 @@ pub fn compose_home_feed(
 
     let mut pool = official.sections.clone();
     let existing_ids: HashSet<String> = pool.iter().map(|s| s.id.clone()).collect();
-    let has_official_speed_dial = pool
-        .iter()
-        .any(|s| s.kind == HomeSectionKind::SpeedDial);
+    let has_official_speed_dial = pool.iter().any(|s| s.kind == HomeSectionKind::SpeedDial);
     let mut local_speed_dial: Option<HomeFeedSection> = None;
     for local in local_sections {
         if !existing_ids.contains(&local.id) && !local.items.is_empty() {
@@ -213,7 +211,9 @@ fn rotate_speed_dial_items(items: &mut [super::HomeFeedItem], rng: &mut Xorshift
         // Rotate a bounded fraction of the pool into the front page so most cards remain
         // visible in adjacent cells while refreshing a few slots per pull-to-refresh.
         let tail_len = items.len() - PAGE_SIZE;
-        let swaps = ((rng.next_u64() as usize) % 4 + 3).min(tail_len).min(PAGE_SIZE);
+        let swaps = ((rng.next_u64() as usize) % 4 + 3)
+            .min(tail_len)
+            .min(PAGE_SIZE);
         for _ in 0..swaps {
             let front_idx = (rng.next_u64() as usize) % PAGE_SIZE;
             let back_idx = PAGE_SIZE + ((rng.next_u64() as usize) % tail_len);
@@ -295,10 +295,22 @@ fn section_priority(kind: &HomeSectionKind, time_bucket: Option<TimeOfDayBucket>
         HomeSectionKind::Generic => 40,
     };
     let time_bonus = match (time_bucket, kind) {
-        (Some(TimeOfDayBucket::Morning), HomeSectionKind::QuickPicks | HomeSectionKind::NewReleaseMix) => 12,
-        (Some(TimeOfDayBucket::Afternoon), HomeSectionKind::PopularSongs | HomeSectionKind::MySupermix) => 10,
-        (Some(TimeOfDayBucket::Evening), HomeSectionKind::ListenAgain | HomeSectionKind::MyMix(_)) => 10,
-        (Some(TimeOfDayBucket::Night), HomeSectionKind::ForgottenFavorites | HomeSectionKind::MoodActivityMix) => 14,
+        (
+            Some(TimeOfDayBucket::Morning),
+            HomeSectionKind::QuickPicks | HomeSectionKind::NewReleaseMix,
+        ) => 12,
+        (
+            Some(TimeOfDayBucket::Afternoon),
+            HomeSectionKind::PopularSongs | HomeSectionKind::MySupermix,
+        ) => 10,
+        (
+            Some(TimeOfDayBucket::Evening),
+            HomeSectionKind::ListenAgain | HomeSectionKind::MyMix(_),
+        ) => 10,
+        (
+            Some(TimeOfDayBucket::Night),
+            HomeSectionKind::ForgottenFavorites | HomeSectionKind::MoodActivityMix,
+        ) => 14,
         _ => 0,
     };
     base + time_bonus

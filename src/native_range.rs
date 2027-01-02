@@ -50,8 +50,11 @@ const RANGE_READ_WAIT_TIMEOUT: Duration = if cfg!(target_os = "android") {
     Duration::from_secs(30)
 };
 
-pub(crate) type UrlRefresher =
-    Arc<dyn Fn(io::ErrorKind) -> std::pin::Pin<Box<dyn Future<Output = Option<Url>> + Send>> + Send + Sync>;
+pub(crate) type UrlRefresher = Arc<
+    dyn Fn(io::ErrorKind) -> std::pin::Pin<Box<dyn Future<Output = Option<Url>> + Send>>
+        + Send
+        + Sync,
+>;
 
 /// Owning handle. Readers cannot keep a cancelled source or its requests alive.
 #[derive(Clone)]
@@ -370,7 +373,11 @@ impl State {
         if self.evicted || self.cancelled || self.cache_target.is_none() {
             return None;
         }
-        if !self.blocks.iter().all(|b| matches!(b, BlockState::Ready(_))) {
+        if !self
+            .blocks
+            .iter()
+            .all(|b| matches!(b, BlockState::Ready(_)))
+        {
             return None;
         }
         let (epoch, header) = self.cache_target.take()?;
@@ -610,7 +617,12 @@ impl Read for RangeReader {
                         .wait_timeout(state, RANGE_READ_WAIT_TIMEOUT)
                         .unwrap();
                     state = guard;
-                    if timeout.timed_out() && matches!(state.blocks[index], BlockState::Missing | BlockState::Pending) {
+                    if timeout.timed_out()
+                        && matches!(
+                            state.blocks[index],
+                            BlockState::Missing | BlockState::Pending
+                        )
+                    {
                         crate::android_diag(&format!(
                             "range wait timeout block={index} pos={position} len={}",
                             self.shared.length
@@ -629,7 +641,12 @@ impl Read for RangeReader {
                         .wait_timeout(state, RANGE_READ_WAIT_TIMEOUT)
                         .unwrap();
                     state = guard;
-                    if timeout.timed_out() && matches!(state.blocks[index], BlockState::Missing | BlockState::Pending) {
+                    if timeout.timed_out()
+                        && matches!(
+                            state.blocks[index],
+                            BlockState::Missing | BlockState::Pending
+                        )
+                    {
                         crate::android_diag(&format!(
                             "range wait timeout block={index} pos={position} len={}",
                             self.shared.length
@@ -777,7 +794,10 @@ impl Read for PeekReader {
                         .unwrap();
                     state = guard;
                     if timeout.timed_out()
-                        && matches!(state.blocks[index], BlockState::Missing | BlockState::Pending)
+                        && matches!(
+                            state.blocks[index],
+                            BlockState::Missing | BlockState::Pending
+                        )
                     {
                         return Err(io::Error::new(
                             io::ErrorKind::TimedOut,
@@ -793,7 +813,10 @@ impl Read for PeekReader {
                         .unwrap();
                     state = guard;
                     if timeout.timed_out()
-                        && matches!(state.blocks[index], BlockState::Missing | BlockState::Pending)
+                        && matches!(
+                            state.blocks[index],
+                            BlockState::Missing | BlockState::Pending
+                        )
                     {
                         return Err(io::Error::new(
                             io::ErrorKind::TimedOut,
@@ -1045,7 +1068,9 @@ pub(crate) fn second_host(url: &Url) -> Option<Url> {
     let server = param("fvip")?;
     if !cluster.starts_with("sn-")
         || cluster.is_empty()
-        || !cluster.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        || !cluster
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-')
         || server.is_empty()
         || !server.chars().all(|c| c.is_ascii_digit())
     {
@@ -1122,9 +1147,7 @@ async fn fetch_once(
             } else {
                 url.clone()
             };
-            let mut req = client
-                .get(request_url)
-                .header(ACCEPT_ENCODING, "identity");
+            let mut req = client.get(request_url).header(ACCEPT_ENCODING, "identity");
             if !use_query_range {
                 req = req.header(RANGE, format!("bytes={}-{}", span.start, span.end - 1));
             }
@@ -1194,7 +1217,11 @@ async fn fetch_once(
         }
         StatusCode::OK if expected == total || use_query_range => {}
         StatusCode::TOO_MANY_REQUESTS => {
-            crate::android_diag(&format!("range HTTP 429 span={}-{}", span.start, span.end - 1));
+            crate::android_diag(&format!(
+                "range HTTP 429 span={}-{}",
+                span.start,
+                span.end - 1
+            ));
             return Err(io::ErrorKind::WouldBlock);
         }
         status if status.is_server_error() => {
@@ -1879,9 +1906,9 @@ mod tests {
         let guest = Arc::new(tokio::sync::Mutex::new((url.join("guest").unwrap(), 0)));
         let refresh: UrlRefresher = Arc::new(move |reason| {
             let authorized = url.join("authorized").unwrap();
-            Box::pin(async move {
-                (reason == io::ErrorKind::PermissionDenied).then_some(authorized)
-            })
+            Box::pin(
+                async move { (reason == io::ErrorKind::PermissionDenied).then_some(authorized) },
+            )
         });
         let client = Client::builder().no_proxy().build().unwrap();
         let bytes = fetch_with_refresh(
@@ -1956,7 +1983,11 @@ mod tests {
     async fn in_memory_reader_never_blocks_or_requests_missing_blocks() {
         let len = FIRST_BLOCK + BLOCK * 4;
         let client = Client::builder().no_proxy().build().unwrap();
-        let source = RangeSource::new(client, Url::parse("https://example.com/a.m4a").unwrap(), len);
+        let source = RangeSource::new(
+            client,
+            Url::parse("https://example.com/a.m4a").unwrap(),
+            len,
+        );
         let mut reader = source.in_memory_reader();
         let mut buf = [0u8; 4];
         let err = reader.read(&mut buf).unwrap_err();
@@ -1969,7 +2000,10 @@ mod tests {
         assert_eq!(reader.read(&mut buf).unwrap(), 4);
         assert_eq!(buf, [42; 4]);
         reader.seek(SeekFrom::Start(FIRST_BLOCK as u64)).unwrap();
-        assert_eq!(reader.read(&mut buf).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(
+            reader.read(&mut buf).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
         source.cancel();
     }
 
@@ -1977,7 +2011,11 @@ mod tests {
     async fn peek_reader_stops_at_peek_blocks_budget_while_head_only() {
         let len = FIRST_BLOCK + BLOCK * 8;
         let client = Client::builder().no_proxy().build().unwrap();
-        let source = RangeSource::new(client, Url::parse("https://example.com/b.webm").unwrap(), len);
+        let source = RangeSource::new(
+            client,
+            Url::parse("https://example.com/b.webm").unwrap(),
+            len,
+        );
         source.set_head_only(true);
         {
             let mut state = source.owner.0.state.lock().unwrap();

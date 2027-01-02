@@ -79,8 +79,8 @@ pub use client::{
     ClientConfig, ClientContext, ClientDiagnostics, ClientOperations, HttpRequestStats,
     LrclibLyricsProvider, LyricLine, LyricWord, LyricsError, LyricsOffsetStore, LyricsProvider,
     LyricsRomanizer, LyricsTranslator, MUSIC_ORIGIN, NeteaseLyricsProvider, OperationDiagnostics,
-    SongLyrics, UnisonLyricsProvider, WordSyncedLine, YtMusicLyricsProvider, lyrics_with_fallback,
-    netease_lyrics_enabled, retime_lyrics, set_netease_lyrics_enabled,
+    SongLyrics, UnisonLyricsProvider, WordSyncedLine, YtMusicLyricsProvider, lyrics_best_parallel,
+    lyrics_with_fallback, netease_lyrics_enabled, retime_lyrics, set_netease_lyrics_enabled,
 };
 pub use client::{
     LibraryAlbum, LibraryArtist, LibraryCollectionCursor, LibraryCollectionItem,

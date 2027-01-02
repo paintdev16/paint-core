@@ -188,7 +188,10 @@ fn parses_rich_home_page_preserving_order_chips_metadata_and_unknown_sections() 
     assert_eq!(page.chips[1].params.as_deref(), Some("clear_params"));
 
     assert_eq!(page.sections.len(), 3);
-    assert_eq!(page.sections[0].title.as_deref(), Some("Selecciones rápidas"));
+    assert_eq!(
+        page.sections[0].title.as_deref(),
+        Some("Selecciones rápidas")
+    );
     assert_eq!(
         page.sections[0].subtitle.as_deref(),
         Some("START RADIO FROM A SONG")
@@ -316,7 +319,13 @@ fn forgotten_favorites_respects_90_day_threshold_dates_dedup_and_diversity() {
     let events = vec![
         event("t1", "Alpha", "Artist A", old, 200),
         // Duplicate edition of t1 should be deduplicated.
-        event("t1_dup", "Alpha (Official Audio)", "Artist A", old - day, 180),
+        event(
+            "t1_dup",
+            "Alpha (Official Audio)",
+            "Artist A",
+            old - day,
+            180,
+        ),
         event("t2", "Beta", "Artist B", old - 5 * day, 220),
         event("t3", "Gamma", "Artist C", old - 20 * day, 190),
         event("t4", "Delta", "Artist D", old - 30 * day, 210),
@@ -444,7 +453,11 @@ fn rotation_is_deterministic_preserves_original_and_varies_across_seeds() {
         &HomeRotationConfig { seed: 99, ..cfg },
     );
     assert_ne!(
-        run_next.sections.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+        run_next
+            .sections
+            .iter()
+            .map(|s| s.id.as_str())
+            .collect::<Vec<_>>(),
         ids1
     );
 }
@@ -478,8 +491,16 @@ fn cache_isolates_accounts_and_filters_rejects_stale_responses_and_retains_on_er
     assert!(cache.finish_request(&tok_acct2, page.clone(), t0));
 
     // Fresh before TTL, missing after TTL, stale preserved for network errors.
-    assert!(cache.get(&acct1_all, t0 + Duration::from_secs(30)).is_some());
-    assert!(cache.get(&acct1_all, t0 + Duration::from_secs(61)).is_none());
+    assert!(
+        cache
+            .get(&acct1_all, t0 + Duration::from_secs(30))
+            .is_some()
+    );
+    assert!(
+        cache
+            .get(&acct1_all, t0 + Duration::from_secs(61))
+            .is_none()
+    );
     assert!(cache.get_stale(&acct1_all).unwrap().stale);
 
     // Invalidating acct-1 leaves acct-2 intact.
@@ -683,7 +704,11 @@ fn personalized_seed_zero_preserves_order_and_items_without_rotate_left() {
         },
     );
     assert_eq!(
-        original.sections.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+        original
+            .sections
+            .iter()
+            .map(|s| s.id.as_str())
+            .collect::<Vec<_>>(),
         ["ytm:albums", "ytm:quick_picks", "ytm:mix1", "ytm:forgotten"]
     );
     for section in &original.sections {
@@ -735,7 +760,11 @@ fn personalized_seed_zero_preserves_order_and_items_without_rotate_left() {
         .iter()
         .find(|s| s.id == "ytm:quick_picks")
         .unwrap();
-    let mix = refreshed.sections.iter().find(|s| s.id == "ytm:mix1").unwrap();
+    let mix = refreshed
+        .sections
+        .iter()
+        .find(|s| s.id == "ytm:mix1")
+        .unwrap();
     let ff = refreshed
         .sections
         .iter()
@@ -745,7 +774,11 @@ fn personalized_seed_zero_preserves_order_and_items_without_rotate_left() {
     assert_eq!(mix.items.len(), 5);
     assert_eq!(ff.items.len(), 5);
     assert_ne!(
-        refreshed.sections.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+        refreshed
+            .sections
+            .iter()
+            .map(|s| s.id.as_str())
+            .collect::<Vec<_>>(),
         ["ytm:albums", "ytm:quick_picks", "ytm:mix1", "ytm:forgotten"]
     );
 }
@@ -954,9 +987,7 @@ fn build_speed_dial_pool_respects_empty_history_semi_persistence_and_artist_dive
             credits_browse_id: None,
         })
         .collect();
-    assert!(
-        build_speed_dial_pool(&[], &[], &collections, &[], &[], 1, &config).is_none()
-    );
+    assert!(build_speed_dial_pool(&[], &[], &collections, &[], &[], 1, &config).is_none());
 
     let history_tracks: Vec<Track> = (0..22)
         .map(|i| {
@@ -969,7 +1000,13 @@ fn build_speed_dial_pool_respects_empty_history_semi_persistence_and_artist_dive
         })
         .collect();
     let related_tracks: Vec<Track> = (0..12)
-        .map(|i| track(&format!("r_{i:02}"), &format!("Rel {i}"), &format!("RelArt {i}")))
+        .map(|i| {
+            track(
+                &format!("r_{i:02}"),
+                &format!("Rel {i}"),
+                &format!("RelArt {i}"),
+            )
+        })
         .collect();
 
     let first_pool = build_speed_dial_pool(
@@ -1094,11 +1131,21 @@ fn local_speed_dial_fallback_is_inserted_at_index_zero_in_original_and_initial_p
     let history: Vec<Track> = (0..9)
         .map(|i| track(&format!("h_{i}"), &format!("H{i}"), &format!("Art{i}")))
         .collect();
-    let local_sd =
-        build_speed_dial_pool(&history, &[], &[], &[], &[], 0, &SpeedDialPoolConfig::default())
-            .unwrap();
+    let local_sd = build_speed_dial_pool(
+        &history,
+        &[],
+        &[],
+        &[],
+        &[],
+        0,
+        &SpeedDialPoolConfig::default(),
+    )
+    .unwrap();
 
-    for mode in [HomeCompositionMode::Original, HomeCompositionMode::Personalized] {
+    for mode in [
+        HomeCompositionMode::Original,
+        HomeCompositionMode::Personalized,
+    ] {
         let out = compose_home_feed(
             &official,
             vec![local_sd.clone()],
@@ -1122,10 +1169,22 @@ fn speed_dial_pool_respects_cooldown_pins_and_shuffles_unpinned_on_refresh() {
     assert_eq!(config.max_replace, 9);
 
     let history: Vec<Track> = (0..30)
-        .map(|i| track(&format!("h_{i:02}"), &format!("H{i}"), &format!("Art{}", i % 15)))
+        .map(|i| {
+            track(
+                &format!("h_{i:02}"),
+                &format!("H{i}"),
+                &format!("Art{}", i % 15),
+            )
+        })
         .collect();
     let related: Vec<Track> = (0..20)
-        .map(|i| track(&format!("r_{i:02}"), &format!("R{i}"), &format!("Rel{}", i % 10)))
+        .map(|i| {
+            track(
+                &format!("r_{i:02}"),
+                &format!("R{i}"),
+                &format!("Rel{}", i % 10),
+            )
+        })
         .collect();
     let pinned = vec!["h_29".to_owned(), "r_19".to_owned()];
 

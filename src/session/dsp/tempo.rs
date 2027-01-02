@@ -267,7 +267,9 @@ where
     fn refill(&mut self) {
         let (stretch, resample) = self.control.stages();
         // Fast exact bypass at 1.0x speed, 0 semitones.
-        if (stretch - 1.0).abs() < 1e-4 && (resample - 1.0).abs() < 1e-4 && self.stretched.is_empty()
+        if (stretch - 1.0).abs() < 1e-4
+            && (resample - 1.0).abs() < 1e-4
+            && self.stretched.is_empty()
         {
             self.pull_input_frames(1);
             let drain = self.channels.min(self.in_buf.len());
@@ -360,7 +362,11 @@ mod tests {
             samples.push(s);
             samples.push(s);
         }
-        SamplesBuffer::new(NonZero::new(2).unwrap(), NonZero::new(rate).unwrap(), samples)
+        SamplesBuffer::new(
+            NonZero::new(2).unwrap(),
+            NonZero::new(rate).unwrap(),
+            samples,
+        )
     }
 
     #[test]

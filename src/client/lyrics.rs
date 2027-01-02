@@ -306,9 +306,9 @@ const BETTER_LYRICS_URL: &str = "https://lyrics-api.boidu.dev/getLyrics";
 const UNISON_LYRICS_URL: &str = "https://unison.betterlyrics.org/lyrics";
 const NETEASE_BASE_URL: &str = "https://music.163.com";
 
-static NETEASE_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static NETEASE_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
-/// Enables or disables optional NetEase Cloud Music lyrics queries (off by default).
+/// Enables or disables optional NetEase Cloud Music lyrics queries (enabled by default).
 pub fn set_netease_lyrics_enabled(enabled: bool) {
     NETEASE_ENABLED.store(enabled, std::sync::atomic::Ordering::Relaxed);
 }
@@ -353,7 +353,7 @@ impl LyricsProvider for UnisonLyricsProvider<'_> {
     }
 }
 
-/// Optional NetEase Cloud Music lyrics provider (disabled until enabled via
+/// Optional NetEase Cloud Music lyrics provider (enabled by default; toggle via
 /// [`set_netease_lyrics_enabled`]).
 pub struct NeteaseLyricsProvider<'a>(pub &'a Client);
 
@@ -469,6 +469,118 @@ pub async fn lyrics_with_fallback(
     }
     if let Some(fallback) = plain_fallback {
         return Ok(Some(fallback));
+    }
+    if let Some(error) = last_error {
+        return Err(error);
+    }
+    Ok(None)
+}
+
+fn lyrics_sync_rank(lyrics: &SongLyrics) -> u8 {
+    if !lyrics.word_synced_lines.is_empty() {
+        3
+    } else if !lyrics.lines.is_empty() {
+        2
+    } else if lyrics
+        .plain_text
+        .as_deref()
+        .is_some_and(|text| !text.trim().is_empty())
+    {
+        1
+    } else {
+        0
+    }
+}
+
+fn update_best_lyrics(
+    best: &mut Option<SongLyrics>,
+    mut candidate: SongLyrics,
+    provider_name: &str,
+) -> u8 {
+    if candidate.source.is_none() {
+        candidate.source = Some(provider_name.to_owned());
+    }
+    let rank = lyrics_sync_rank(&candidate);
+    if rank > best.as_ref().map_or(0, lyrics_sync_rank) {
+        *best = Some(candidate);
+    }
+    rank
+}
+
+async fn run_tier_parallel(
+    track: &Track,
+    providers: &[&dyn LyricsProvider],
+    best: &mut Option<SongLyrics>,
+    last_error: &mut Option<LyricsError>,
+) {
+    use std::task::{Context, Poll};
+
+    if providers.is_empty() {
+        return;
+    }
+    let mut pending: Vec<_> = providers
+        .iter()
+        .map(|provider| (provider.name(), Some(provider.fetch(track))))
+        .collect();
+
+    std::future::poll_fn(|cx: &mut Context<'_>| {
+        let mut any_pending = false;
+        for (name, slot) in &mut pending {
+            let Some(fut) = slot.as_mut() else {
+                continue;
+            };
+            match fut.as_mut().poll(cx) {
+                Poll::Ready(result) => {
+                    *slot = None;
+                    match result {
+                        Ok(Some(lyrics)) => {
+                            let rank = update_best_lyrics(best, lyrics, name);
+                            // Word-synced karaoke is the highest possible tier; cancel remaining calls immediately.
+                            if rank == 3 {
+                                return Poll::Ready(());
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(error) => *last_error = Some(error),
+                    }
+                }
+                Poll::Pending => any_pending = true,
+            }
+        }
+        if any_pending {
+            Poll::Pending
+        } else {
+            Poll::Ready(())
+        }
+    })
+    .await;
+}
+
+/// Queries lyrics providers in parallel by tier, preferring the highest sync precision:
+/// word-synced karaoke > line-synced > plain text.
+///
+/// - `tier1` runs concurrently; returns immediately once word-synced lyrics arrive,
+///   or right after the tier finishes if any line-synced lyrics were found.
+/// - `tier2` runs only if `tier1` produced no synced lyrics; returns immediately once synced.
+/// - `tier3` runs only if neither `tier1` nor `tier2` produced synced lyrics.
+pub async fn lyrics_best_parallel(
+    track: &Track,
+    tier1: &[&dyn LyricsProvider],
+    tier2: &[&dyn LyricsProvider],
+    tier3: &[&dyn LyricsProvider],
+) -> Result<Option<SongLyrics>, LyricsError> {
+    let mut best: Option<SongLyrics> = None;
+    let mut last_error: Option<LyricsError> = None;
+
+    for tier in [tier1, tier2, tier3] {
+        if best.as_ref().is_some_and(|l| lyrics_sync_rank(l) >= 2) {
+            break;
+        }
+        run_tier_parallel(track, tier, &mut best, &mut last_error).await;
+    }
+
+    if best.is_some() {
+        return Ok(best);
     }
     if let Some(error) = last_error {
         return Err(error);
@@ -811,7 +923,9 @@ impl Client {
             .query(&[("prettyPrint", "false"), ("fields", FIELDS)])
             .header(
                 reqwest::header::USER_AGENT,
-                format!("com.google.android.apps.youtube.music/{VERSION} (Linux; U; Android 14) gzip"),
+                format!(
+                    "com.google.android.apps.youtube.music/{VERSION} (Linux; U; Android 14) gzip"
+                ),
             )
             .header("X-YouTube-Client-Name", "21")
             .header("X-YouTube-Client-Version", VERSION)
@@ -893,6 +1007,19 @@ impl Client {
         Ok(parse_ttml_lyrics(ttml))
     }
 
+    /// Queries lyrics concurrently across built-in tiers for maximum synced hit rate:
+    /// 1. Parallel: Better Lyrics, Unison, LRCLIB (word-synced wins immediately).
+    /// 2. Parallel fallback: NetEase Cloud Music (when enabled).
+    /// 3. Final fallback: YouTube Music (timed or plain).
+    pub async fn lyrics_best(&self, track: &Track) -> Result<Option<SongLyrics>, LyricsError> {
+        let better = BetterLyricsProvider(self);
+        let unison = UnisonLyricsProvider(self);
+        let lrclib = LrclibLyricsProvider(self);
+        let netease = NeteaseLyricsProvider(self);
+        let ytm = YtMusicLyricsProvider(self);
+        lyrics_best_parallel(track, &[&better, &unison, &lrclib], &[&netease], &[&ytm]).await
+    }
+
     /// Looks up lyrics using [`lyrics_with_fallback`] with LRCLIB tried first,
     /// or a custom ordered provider list when supplied.
     pub async fn lyrics_with_fallback(
@@ -963,15 +1090,7 @@ impl Client {
         let search_bytes = read_bounded_lyrics(search_resp, MAX_LYRICS_RESPONSE_BYTES).await?;
         let found: serde_json::Value =
             serde_json::from_slice(&search_bytes).map_err(|_| LyricsError::Decode)?;
-        let Some(song_id) = found["result"]["songs"].as_array().and_then(|songs| {
-            songs.iter().find_map(|s| {
-                let dt = s["dt"].as_u64()?;
-                let diff = (dt as i64 - duration_ms as i64).abs();
-                (diff <= (MAX_DURATION_DIFFERENCE_SECONDS * 1000.0) as i64)
-                    .then(|| s["id"].as_u64())
-                    .flatten()
-            })
-        }) else {
+        let Some(song_id) = pick_netease_song_id(&found, duration_ms) else {
             return Ok(None);
         };
         let id_str = song_id.to_string();
@@ -979,7 +1098,12 @@ impl Client {
             .http
             .get(format!("{NETEASE_BASE_URL}/api/song/lyric/v1"))
             .header(reqwest::header::REFERER, NETEASE_BASE_URL)
-            .query(&[("id", id_str.as_str()), ("lv", "-1"), ("tv", "-1"), ("rv", "-1")])
+            .query(&[
+                ("id", id_str.as_str()),
+                ("lv", "-1"),
+                ("tv", "-1"),
+                ("rv", "-1"),
+            ])
             .timeout(Duration::from_secs(4))
             .send()
             .await
@@ -1974,6 +2098,178 @@ mod tests {
         assert_eq!(ne.source.as_deref(), Some("netease"));
         assert_eq!(ne.translated_lines[0].text, "Hello");
         assert_eq!(ne.romanized_lines[0].text, "Ho-la");
+
+        let netease_search = serde_json::json!({
+            "result": {
+                "songs": [
+                    {"id": 10, "dt": 182_500},
+                    {"id": 20, "duration": 180_200},
+                    {"id": 30, "dt": 195_000}
+                ]
+            }
+        });
+        assert_eq!(pick_netease_song_id(&netease_search, 180_000), Some(20));
+        assert_eq!(pick_netease_song_id(&netease_search, 210_000), None);
+    }
+
+    #[tokio::test]
+    async fn parallel_lookup_prefers_word_synced_and_stops_at_first_synced_tier() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct Stub {
+            name: &'static str,
+            called: Option<std::sync::Arc<AtomicBool>>,
+            make: fn() -> Result<Option<SongLyrics>, LyricsError>,
+        }
+        impl LyricsProvider for Stub {
+            fn name(&self) -> &str {
+                self.name
+            }
+            fn fetch<'a>(
+                &'a self,
+                _track: &'a Track,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = Result<Option<SongLyrics>, LyricsError>>
+                        + Send
+                        + 'a,
+                >,
+            > {
+                if let Some(flag) = &self.called {
+                    flag.store(true, Ordering::SeqCst);
+                }
+                Box::pin(async move { (self.make)() })
+            }
+        }
+
+        let track = Track {
+            video_id: "Kr4EQDVETuA".into(),
+            title: "Test".into(),
+            artists: vec!["Artist".into()],
+            album_title: None,
+            duration_seconds: Some(180),
+            thumbnails: Vec::new(),
+            suggestion_details: None,
+        };
+
+        let line_synced = Stub {
+            name: "lrclib",
+            called: None,
+            make: || {
+                Ok(Some(SongLyrics {
+                    source: None,
+                    plain_text: None,
+                    lines: vec![LyricLine {
+                        start_ms: 1_000,
+                        text: "Uno".into(),
+                    }],
+                    word_synced_lines: Vec::new(),
+                    romanized_lines: Vec::new(),
+                    translated_lines: Vec::new(),
+                    translation_language: None,
+                }))
+            },
+        };
+        let word_synced = Stub {
+            name: "better_lyrics",
+            called: None,
+            make: || {
+                Ok(Some(SongLyrics {
+                    source: None,
+                    plain_text: None,
+                    lines: vec![LyricLine {
+                        start_ms: 1_000,
+                        text: "Uno".into(),
+                    }],
+                    word_synced_lines: vec![WordSyncedLine {
+                        text: "Uno".into(),
+                        start_ms: Some(1_000),
+                        end_ms: Some(2_000),
+                        words: vec![LyricWord {
+                            text: "Uno".into(),
+                            start_ms: Some(1_000),
+                            end_ms: Some(2_000),
+                        }],
+                    }],
+                    romanized_lines: Vec::new(),
+                    translated_lines: Vec::new(),
+                    translation_language: None,
+                }))
+            },
+        };
+        let plain = Stub {
+            name: "plain_t1",
+            called: None,
+            make: || {
+                Ok(Some(SongLyrics {
+                    source: None,
+                    plain_text: Some("Texto".into()),
+                    lines: Vec::new(),
+                    word_synced_lines: Vec::new(),
+                    romanized_lines: Vec::new(),
+                    translated_lines: Vec::new(),
+                    translation_language: None,
+                }))
+            },
+        };
+        let failing = Stub {
+            name: "failing",
+            called: None,
+            make: || Err(LyricsError::Timeout),
+        };
+
+        // Tier 1 word-synced beats line-synced even when listed second, and skips Tier 2/3.
+        let t2_flag = std::sync::Arc::new(AtomicBool::new(false));
+        let t3_flag = std::sync::Arc::new(AtomicBool::new(false));
+        let t2 = Stub {
+            name: "netease",
+            called: Some(t2_flag.clone()),
+            make: || {
+                Ok(Some(SongLyrics {
+                    source: None,
+                    plain_text: None,
+                    lines: vec![LyricLine {
+                        start_ms: 500,
+                        text: "NetEase".into(),
+                    }],
+                    word_synced_lines: Vec::new(),
+                    romanized_lines: Vec::new(),
+                    translated_lines: Vec::new(),
+                    translation_language: None,
+                }))
+            },
+        };
+        let t3 = Stub {
+            name: "youtube_music",
+            called: Some(t3_flag.clone()),
+            make: || Err(LyricsError::Transport),
+        };
+
+        let winner = lyrics_best_parallel(&track, &[&line_synced, &word_synced], &[&t2], &[&t3])
+            .await
+            .unwrap()
+            .expect("should pick word-synced");
+        assert_eq!(winner.source.as_deref(), Some("better_lyrics"));
+        assert!(!winner.word_synced_lines.is_empty());
+        assert!(!t2_flag.load(Ordering::SeqCst));
+        assert!(!t3_flag.load(Ordering::SeqCst));
+
+        // When Tier 1 only has plain/error, Tier 2 synced wins and Tier 3 is skipped.
+        let from_t2 = lyrics_best_parallel(&track, &[&plain, &failing], &[&t2], &[&t3])
+            .await
+            .unwrap()
+            .expect("should fall back to Tier 2 synced");
+        assert_eq!(from_t2.source.as_deref(), Some("netease"));
+        assert!(t2_flag.load(Ordering::SeqCst));
+        assert!(!t3_flag.load(Ordering::SeqCst));
+
+        // When Tier 2/3 fail or return empty, Tier 1 plain text is preserved.
+        let fallback_plain = lyrics_best_parallel(&track, &[&plain], &[&failing], &[&t3])
+            .await
+            .unwrap()
+            .expect("should preserve plain fallback");
+        assert_eq!(fallback_plain.source.as_deref(), Some("plain_t1"));
+        assert_eq!(fallback_plain.plain_text.as_deref(), Some("Texto"));
     }
 }
 
@@ -2005,6 +2301,21 @@ fn parse_unison_json(json: &serde_json::Value) -> Option<SongLyrics> {
         });
     }
     None
+}
+
+fn pick_netease_song_id(found: &serde_json::Value, target_ms: u64) -> Option<u64> {
+    let tolerance_ms = (MAX_DURATION_DIFFERENCE_SECONDS * 1000.0) as i64;
+    found["result"]["songs"]
+        .as_array()?
+        .iter()
+        .filter_map(|song| {
+            let id = song["id"].as_u64()?;
+            let dt = song["dt"].as_u64().or_else(|| song["duration"].as_u64())?;
+            let diff = (dt as i64 - target_ms as i64).abs();
+            (diff <= tolerance_ms).then_some((diff, id))
+        })
+        .min_by_key(|(diff, _)| *diff)
+        .map(|(_, id)| id)
 }
 
 fn parse_netease_json(json: &serde_json::Value) -> Option<SongLyrics> {

@@ -52,10 +52,7 @@ pub struct LyricsDiskCache {
 }
 
 impl LyricsDiskCache {
-    pub fn new(
-        dir: impl Into<PathBuf>,
-        custom_dir: impl Into<PathBuf>,
-    ) -> Self {
+    pub fn new(dir: impl Into<PathBuf>, custom_dir: impl Into<PathBuf>) -> Self {
         Self::with_limits(
             dir,
             custom_dir,
@@ -115,7 +112,8 @@ impl LyricsDiskCache {
             video_id: video_id.to_owned(),
             lyrics: lyrics.clone(),
         };
-        let bytes = encode_gzip(&entry).ok_or_else(|| "no se pudieron comprimir las letras".to_owned())?;
+        let bytes =
+            encode_gzip(&entry).ok_or_else(|| "no se pudieron comprimir las letras".to_owned())?;
         write_atomic(&path, &bytes)
     }
 
@@ -287,7 +285,8 @@ pub fn load_local_lyrics_file(path: impl AsRef<Path>) -> Result<SongLyrics, Stri
     if bytes.len() > 2 * 1024 * 1024 {
         return Err("el archivo de letras es demasiado grande".into());
     }
-    let text = String::from_utf8(bytes).map_err(|_| "el archivo de letras no es UTF-8".to_owned())?;
+    let text =
+        String::from_utf8(bytes).map_err(|_| "el archivo de letras no es UTF-8".to_owned())?;
     parse_local_lrc(&text).ok_or_else(|| "el archivo de letras está vacío".to_owned())
 }
 
@@ -357,7 +356,8 @@ mod tests {
     use super::*;
 
     fn temp_dirs(tag: &str) -> (PathBuf, PathBuf) {
-        let root = std::env::temp_dir().join(format!("paint-core-lyrics-{tag}-{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("paint-core-lyrics-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let cache = root.join("cache");
         let custom = root.join("custom");
@@ -375,7 +375,10 @@ mod tests {
         assert_eq!(sample.lines[0].start_ms, 12_500);
 
         cache.save_at("dQw4w9WgXcQ", Some(&sample), 1_000);
-        assert_eq!(cache.load_at("dQw4w9WgXcQ", 1_050), Some(Some(sample.clone())));
+        assert_eq!(
+            cache.load_at("dQw4w9WgXcQ", 1_050),
+            Some(Some(sample.clone()))
+        );
         assert_eq!(cache.load_at("dQw4w9WgXcQ", 1_101), None);
 
         cache.save_at("abcdefghijk", None, 1_000);

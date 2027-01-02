@@ -23,7 +23,8 @@ fn temp_dir(name: &str) -> PathBuf {
 
 fn open_store(name: &str, max_bytes: usize) -> (PathBuf, Arc<OfflineMediaStore>) {
     let dir = temp_dir(name);
-    let store = Arc::new(OfflineMediaStore::open(&dir, NonZeroUsize::new(max_bytes).unwrap()).unwrap());
+    let store =
+        Arc::new(OfflineMediaStore::open(&dir, NonZeroUsize::new(max_bytes).unwrap()).unwrap());
     (dir, store)
 }
 
@@ -63,7 +64,8 @@ async fn downloads_full_http_200_and_verifies_sha256_integrity() {
         .await;
 
     let (dir, store) = open_store("full-200", 1024 * 1024);
-    let manager = DownloadManager::open(Arc::clone(&store), DownloadManagerConfig::default()).unwrap();
+    let manager =
+        DownloadManager::open(Arc::clone(&store), DownloadManagerConfig::default()).unwrap();
     manager
         .enqueue(DownloadRequest::direct_url(
             "track-1",
@@ -87,7 +89,10 @@ async fn resumes_from_part_file_using_http_206_range_and_if_range() {
     let url = format!("{}/resume.m4a", server.uri());
     Mock::given(method("GET"))
         .and(path("/resume.m4a"))
-        .and(header("range", format!("bytes={split}-{}", full.len() - 1).as_str()))
+        .and(header(
+            "range",
+            format!("bytes={split}-{}", full.len() - 1).as_str(),
+        ))
         .and(header("if-range", "\"v1\""))
         .respond_with(
             ResponseTemplate::new(206)
@@ -123,7 +128,8 @@ async fn resumes_from_part_file_using_http_206_range_and_if_range() {
     }]);
     fs::write(store.root().join("downloads.json"), persisted.to_string()).unwrap();
 
-    let manager = DownloadManager::open(Arc::clone(&store), DownloadManagerConfig::default()).unwrap();
+    let manager =
+        DownloadManager::open(Arc::clone(&store), DownloadManagerConfig::default()).unwrap();
     manager.resume("track-r").unwrap();
 
     let done = wait_for_state(&manager, "track-r", DownloadState::Completed).await;
@@ -143,7 +149,8 @@ async fn handles_http_404_as_unavailable_without_retrying() {
         .await;
 
     let (dir, store) = open_store("http-404", 1024 * 1024);
-    let manager = DownloadManager::open(Arc::clone(&store), DownloadManagerConfig::default()).unwrap();
+    let manager =
+        DownloadManager::open(Arc::clone(&store), DownloadManagerConfig::default()).unwrap();
     manager
         .enqueue(DownloadRequest::direct_url(
             "track-404",
@@ -181,7 +188,8 @@ async fn recovers_interrupted_downloads_as_paused_and_cleans_orphans() {
     }]);
     fs::write(store.root().join("downloads.json"), persisted.to_string()).unwrap();
 
-    let manager = DownloadManager::open(Arc::clone(&store), DownloadManagerConfig::default()).unwrap();
+    let manager =
+        DownloadManager::open(Arc::clone(&store), DownloadManagerConfig::default()).unwrap();
     let snap = manager.snapshot();
     assert_eq!(snap.len(), 1);
     assert_eq!(snap[0].state, DownloadState::Paused);
@@ -223,10 +231,16 @@ async fn prevents_duplicate_enqueue_and_supports_cancel_and_concurrent_downloads
     let url_a = format!("{}/a.m4a", server.uri());
     let url_b = format!("{}/b.m4a", server.uri());
 
-    manager.enqueue(DownloadRequest::direct_url("a", &url_a)).unwrap();
+    manager
+        .enqueue(DownloadRequest::direct_url("a", &url_a))
+        .unwrap();
     // Duplicate enqueue must not trigger a second download.
-    manager.enqueue(DownloadRequest::direct_url("a", &url_a)).unwrap();
-    manager.enqueue(DownloadRequest::direct_url("b", &url_b)).unwrap();
+    manager
+        .enqueue(DownloadRequest::direct_url("a", &url_a))
+        .unwrap();
+    manager
+        .enqueue(DownloadRequest::direct_url("b", &url_b))
+        .unwrap();
 
     wait_for_state(&manager, "a", DownloadState::Completed).await;
     wait_for_state(&manager, "b", DownloadState::Completed).await;
@@ -238,8 +252,14 @@ async fn prevents_duplicate_enqueue_and_supports_cancel_and_concurrent_downloads
 
 #[test]
 fn parses_valid_and_rejects_invalid_content_range() {
-    assert_eq!(parse_content_range("bytes 0-99/100").unwrap(), (0, 99, Some(100)));
-    assert_eq!(parse_content_range("bytes 50-99/*").unwrap(), (50, 99, None));
+    assert_eq!(
+        parse_content_range("bytes 0-99/100").unwrap(),
+        (0, 99, Some(100))
+    );
+    assert_eq!(
+        parse_content_range("bytes 50-99/*").unwrap(),
+        (50, 99, None)
+    );
     assert!(parse_content_range("bytes 100-50/200").is_err());
     assert!(parse_content_range("items 0-10/20").is_err());
 }
@@ -341,7 +361,8 @@ async fn falls_back_to_sequential_200_ok_truncating_stale_part_file() {
     }]);
     fs::write(store.root().join("downloads.json"), persisted.to_string()).unwrap();
 
-    let manager = DownloadManager::open(Arc::clone(&store), DownloadManagerConfig::default()).unwrap();
+    let manager =
+        DownloadManager::open(Arc::clone(&store), DownloadManagerConfig::default()).unwrap();
     manager.resume("fb-1").unwrap();
 
     wait_for_state(&manager, "fb-1", DownloadState::Completed).await;
@@ -544,7 +565,8 @@ fn loads_legacy_downloads_json_without_completed_ranges() {
     }]);
     fs::write(store.root().join("downloads.json"), legacy.to_string()).unwrap();
 
-    let manager = DownloadManager::open(Arc::clone(&store), DownloadManagerConfig::default()).unwrap();
+    let manager =
+        DownloadManager::open(Arc::clone(&store), DownloadManagerConfig::default()).unwrap();
     let snap = manager.snapshot();
     assert_eq!(snap.len(), 1);
     assert_eq!(snap[0].state, DownloadState::Paused);
@@ -557,7 +579,9 @@ fn loads_legacy_downloads_json_without_completed_ranges() {
 fn speed_tracker_smooths_spikes_avoids_div_zero_and_resets() {
     let mut tracker = SpeedTracker::new();
     // First valid window initializes EMA directly: 100 KB / 0.5 s = 200_000 B/s.
-    let s1 = tracker.record_at(100_000, Duration::from_millis(500)).unwrap();
+    let s1 = tracker
+        .record_at(100_000, Duration::from_millis(500))
+        .unwrap();
     assert_eq!(s1, 200_000);
 
     // Zero duration must not panic or divide by zero.
@@ -566,7 +590,9 @@ fn speed_tracker_smooths_spikes_avoids_div_zero_and_resets() {
 
     // Sudden 10x spike (2_000_000 B/s) is dampened by EMA (alpha = 0.30):
     // 0.30 * 2_000_000 + 0.70 * 200_000 = 740_000 B/s.
-    let s2 = tracker.record_at(1_000_000, Duration::from_millis(500)).unwrap();
+    let s2 = tracker
+        .record_at(1_000_000, Duration::from_millis(500))
+        .unwrap();
     assert_eq!(s2, 740_000);
 
     // ETA avoids division by zero and returns None when complete or stalled.
@@ -576,7 +602,9 @@ fn speed_tracker_smooths_spikes_avoids_div_zero_and_resets() {
 
     // Reset clears prior EMA so a resumed download starts fresh.
     tracker.reset();
-    let s3 = tracker.record_at(50_000, Duration::from_millis(500)).unwrap();
+    let s3 = tracker
+        .record_at(50_000, Duration::from_millis(500))
+        .unwrap();
     assert_eq!(s3, 100_000);
 }
 
@@ -587,7 +615,10 @@ fn pending_chunks_and_range_merging_handle_gaps_without_overlaps() {
     assert_eq!(ranges, vec![(0, 4_000), (8_000, 10_000)]);
     assert_eq!(total_covered(&ranges), 6_000);
     assert_eq!(contiguous_prefix(&ranges), 4_000);
-    assert_eq!(pending_chunks(10_000, &ranges, 3_000), vec![(4_000, 6_999), (7_000, 7_999)]);
+    assert_eq!(
+        pending_chunks(10_000, &ranges, 3_000),
+        vec![(4_000, 6_999), (7_000, 7_999)]
+    );
 }
 
 #[test]

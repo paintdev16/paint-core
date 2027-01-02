@@ -121,10 +121,7 @@ impl HomeFeedCache {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let next = state
-            .global_epoch
-            .checked_add(1)
-            .unwrap_or(1);
+        let next = state.global_epoch.checked_add(1).unwrap_or(1);
         state.global_epoch = next;
         state.latest_generation.insert(key.clone(), next);
         HomeFeedRequestToken {
@@ -205,9 +202,7 @@ impl HomeFeedCache {
         state
             .entries
             .retain(|key, _| key.account_scope != account_scope);
-        state
-            .order
-            .retain(|key| key.account_scope != account_scope);
+        state.order.retain(|key| key.account_scope != account_scope);
         state
             .latest_generation
             .retain(|key, _| key.account_scope != account_scope);

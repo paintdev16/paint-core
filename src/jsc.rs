@@ -165,7 +165,10 @@ impl Solver {
         let sts = match read_kept_sts(&js_path, &sts_path) {
             Some(sts) => sts,
             None => {
-                let url = format!("https://www.youtube.com/s/player/{id}/{}", Script::Web.path());
+                let url = format!(
+                    "https://www.youtube.com/s/player/{id}/{}",
+                    Script::Web.path()
+                );
                 let base_js = fetch_text(client, &url).await?;
                 signature_timestamp(&base_js)
                     .ok_or_else(|| format!("sin signatureTimestamp en player {stem}"))?
@@ -208,8 +211,8 @@ impl Solver {
 
     async fn prepare(&self, client: &Client, script: Script) -> Result<PlayerInfo, String> {
         let iframe = fetch_text(client, "https://www.youtube.com/iframe_api").await?;
-        let id =
-            player_id(&iframe).ok_or_else(|| "no se encontró versión de player en iframe_api".to_owned())?;
+        let id = player_id(&iframe)
+            .ok_or_else(|| "no se encontró versión de player en iframe_api".to_owned())?;
         let stem = script.stem(&id);
         let js_path = self.dir.join(format!("{stem}.js"));
         let sts_path = self.dir.join(format!("{stem}.sts"));
@@ -257,7 +260,9 @@ impl Solver {
         if n.is_none() && sig.is_none() {
             return Ok((None, None));
         }
-        let path = self.dir.join(format!("{}.js", player.script.stem(&player.id)));
+        let path = self
+            .dir
+            .join(format!("{}.js", player.script.stem(&player.id)));
         let (reply, rx) = oneshot::channel();
         self.dispatch(SolveJob {
             path: path.clone(),
@@ -270,7 +275,12 @@ impl Solver {
             Err(_) => {
                 // Worker exited on idle timeout right as the job was sent; retry once.
                 let (reply, rx) = oneshot::channel();
-                self.dispatch(SolveJob { path, n, sig, reply })?;
+                self.dispatch(SolveJob {
+                    path,
+                    n,
+                    sig,
+                    reply,
+                })?;
                 rx.await.map_err(|e| e.to_string())?
             }
         }
@@ -511,9 +521,8 @@ fn compile_solver(pre: &str) -> Result<Vec<u8>, String> {
     rt.set_max_stack_size(64 << 20);
     set_watchdog(&rt);
     let ctx = Context::full(&rt).map_err(|e| e.to_string())?;
-    let src = format!(
-        "var _r = {{n: null, sig: null}};\n(function (_result) {{\n{pre}\n}})(_r);\n\0"
-    );
+    let src =
+        format!("var _r = {{n: null, sig: null}};\n(function (_result) {{\n{pre}\n}})(_r);\n\0");
     ctx.with(|ctx| unsafe {
         let c = ctx.as_raw().as_ptr();
         let flags = (qjs::JS_EVAL_TYPE_GLOBAL | qjs::JS_EVAL_FLAG_COMPILE_ONLY) as i32;
@@ -592,7 +601,10 @@ fn player_id(iframe: &str) -> Option<String> {
 fn signature_timestamp(base: &str) -> Option<u32> {
     ["signatureTimestamp", "sts"].iter().find_map(|key| {
         base.match_indices(key).find_map(|(i, _)| {
-            let rest = base[i + key.len()..].trim_start().strip_prefix(':')?.trim_start();
+            let rest = base[i + key.len()..]
+                .trim_start()
+                .strip_prefix(':')?
+                .trim_start();
             let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
             (5..=8)
                 .contains(&digits.len())
@@ -609,8 +621,10 @@ mod tests {
     #[test]
     fn parses_player_id_and_signature_timestamp() {
         assert_eq!(
-            player_id(r"var a='https:\/\/www.youtube.com\/s\/player\/5203c085\/www-widgetapi.vflset'")
-                .as_deref(),
+            player_id(
+                r"var a='https:\/\/www.youtube.com\/s\/player\/5203c085\/www-widgetapi.vflset'"
+            )
+            .as_deref(),
             Some("5203c085")
         );
         assert_eq!(
@@ -625,13 +639,11 @@ mod tests {
 
     #[test]
     fn parses_signature_cipher_components() {
-        let (url, sig) =
-            parse_signature_cipher("s=abc%201&sp=sig&url=https%3A%2F%2Frr1.googlevideo.com%2Fvideoplayback%3Fn%3Dxyz")
-                .unwrap();
-        assert_eq!(
-            url,
-            "https://rr1.googlevideo.com/videoplayback?n=xyz"
-        );
+        let (url, sig) = parse_signature_cipher(
+            "s=abc%201&sp=sig&url=https%3A%2F%2Frr1.googlevideo.com%2Fvideoplayback%3Fn%3Dxyz",
+        )
+        .unwrap();
+        assert_eq!(url, "https://rr1.googlevideo.com/videoplayback?n=xyz");
         assert_eq!(sig, Some(("abc 1".to_owned(), "sig".to_owned())));
     }
 }

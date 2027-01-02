@@ -169,15 +169,17 @@ mod tests {
     #[test]
     fn holds_peaks_under_ceiling_and_releases() {
         let mut l = Limiter::new(Arc::new(AtomicBool::new(true)), 48_000, 2);
-        let out = run(&mut l, 24_000, |i| if i < 12_000 { sine(i, 2.0) } else { sine(i, 0.4) });
-        let max_loud = out[..12_000 * 2]
-            .iter()
-            .fold(0.0f32, |m, s| m.max(s.abs()));
+        let out = run(&mut l, 24_000, |i| {
+            if i < 12_000 {
+                sine(i, 2.0)
+            } else {
+                sine(i, 0.4)
+            }
+        });
+        let max_loud = out[..12_000 * 2].iter().fold(0.0f32, |m, s| m.max(s.abs()));
         assert!(max_loud <= CEILING * 1.01, "peak {max_loud}");
         // After ~250ms of quiet audio it should have released.
-        let tail_peak = out[23_000 * 2..]
-            .iter()
-            .fold(0.0f32, |m, s| m.max(s.abs()));
+        let tail_peak = out[23_000 * 2..].iter().fold(0.0f32, |m, s| m.max(s.abs()));
         assert!((tail_peak - 0.4).abs() < 0.02, "tail={tail_peak}");
     }
 

@@ -246,7 +246,8 @@ impl HomeFeedPage {
                 } else {
                     HomeSectionPresentation::HorizontalCarousel
                 };
-                let items: Vec<HomeFeedItem> = section.rows.iter().map(HomeFeedItem::from).collect();
+                let items: Vec<HomeFeedItem> =
+                    section.rows.iter().map(HomeFeedItem::from).collect();
                 let kind = classifier::classify_section(
                     section.title.as_deref(),
                     section.strapline.as_deref(),
@@ -342,7 +343,10 @@ pub(crate) fn stable_section_id(
             return format!("{prefix}:{:016x}", fnv1a_64(playlist_id.as_bytes()));
         }
     }
-    if let Some(title) = title.map(classifier::normalize_match_text).filter(|s| !s.is_empty()) {
+    if let Some(title) = title
+        .map(classifier::normalize_match_text)
+        .filter(|s| !s.is_empty())
+    {
         return format!("{prefix}:{}_{index}", title.replace(' ', "_"));
     }
     format!("{prefix}:section_{index}")

@@ -10,8 +10,8 @@
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::RwLock;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAGIC: &[u8; 7] = b"pmac\x001\n";
@@ -132,7 +132,11 @@ pub fn get(video_id: &str) -> Option<(AudioCacheHeader, Vec<u8>)> {
     if !is_enabled() || !crate::is_youtube_video_id(video_id) {
         return None;
     }
-    let dir = CONFIG.read().unwrap_or_else(|e| e.into_inner()).dir.clone()?;
+    let dir = CONFIG
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .dir
+        .clone()?;
     let path = entry_path(&dir, video_id);
     let mut file = File::open(&path).ok()?;
     let mut magic = [0u8; 7];
@@ -274,7 +278,10 @@ mod tests {
     use super::*;
 
     fn temp_cache_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("paint-core-audio-cache-{tag}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "paint-core-audio-cache-{tag}-{}",
+            std::process::id()
+        ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir

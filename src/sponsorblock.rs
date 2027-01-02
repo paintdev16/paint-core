@@ -56,8 +56,8 @@ pub fn video_id_prefix(video_id: &str) -> String {
 
 /// Parses and filters a SponsorBlock JSON response for `video_id`.
 pub fn parse_segments(json: &[u8], video_id: &str) -> Result<Vec<SkipSegment>, String> {
-    let videos: Vec<ApiVideo> =
-        serde_json::from_slice(json).map_err(|e| format!("respuesta SponsorBlock inválida: {e}"))?;
+    let videos: Vec<ApiVideo> = serde_json::from_slice(json)
+        .map_err(|e| format!("respuesta SponsorBlock inválida: {e}"))?;
     let mut out: Vec<SkipSegment> = videos
         .into_iter()
         .filter(|v| v.video_id == video_id)
@@ -103,7 +103,11 @@ pub async fn fetch_segments(http: &Client, video_id: &str) -> Result<Vec<SkipSeg
         return Err(format!("HTTP {}", resp.status()));
     }
     let mut buf = Vec::new();
-    while let Some(chunk) = resp.chunk().await.map_err(|e| e.without_url().to_string())? {
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| e.without_url().to_string())?
+    {
         if buf.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
             return Err("respuesta SponsorBlock demasiado grande".into());
         }

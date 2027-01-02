@@ -401,10 +401,15 @@ impl Resolve for DohResolver {
 fn build_dns_query(host: &str, qtype: u16) -> Result<Vec<u8>, io::Error> {
     let mut packet = Vec::with_capacity(64);
     // Header: ID=0 (RFC 8484), QR=0, RD=1, QDCOUNT=1.
-    packet.extend_from_slice(&[0x00, 0x00, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+    packet.extend_from_slice(&[
+        0x00, 0x00, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ]);
     for label in host.trim_end_matches('.').split('.') {
         if label.is_empty() || label.len() > 63 {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "nombre DNS inválido"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "nombre DNS inválido",
+            ));
         }
         packet.push(label.len() as u8);
         packet.extend_from_slice(label.as_bytes());
@@ -419,7 +424,10 @@ fn skip_dns_name(packet: &[u8], mut offset: usize) -> Result<usize, io::Error> {
     let mut hops = 0usize;
     loop {
         if offset >= packet.len() {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "nombre DNS truncado"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "nombre DNS truncado",
+            ));
         }
         let len = packet[offset];
         if len == 0 {
@@ -427,7 +435,10 @@ fn skip_dns_name(packet: &[u8], mut offset: usize) -> Result<usize, io::Error> {
         }
         if len & 0xC0 == 0xC0 {
             if offset + 1 >= packet.len() {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "puntero DNS truncado"));
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "puntero DNS truncado",
+                ));
             }
             hops += 1;
             if hops > MAX_NAME_POINTER_HOPS {
@@ -436,7 +447,10 @@ fn skip_dns_name(packet: &[u8], mut offset: usize) -> Result<usize, io::Error> {
             return Ok(offset + 2);
         }
         if len & 0xC0 != 0 {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "etiqueta DNS inválida"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "etiqueta DNS inválida",
+            ));
         }
         offset += 1 + usize::from(len);
     }
@@ -444,7 +458,10 @@ fn skip_dns_name(packet: &[u8], mut offset: usize) -> Result<usize, io::Error> {
 
 fn parse_dns_response(packet: &[u8], expected_type: u16) -> Result<(Vec<IpAddr>, u64), io::Error> {
     if packet.len() < 12 {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "respuesta DNS corta"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "respuesta DNS corta",
+        ));
     }
     let rcode = packet[3] & 0x0F;
     if rcode != 0 {
@@ -456,7 +473,10 @@ fn parse_dns_response(packet: &[u8], expected_type: u16) -> Result<(Vec<IpAddr>,
     for _ in 0..qdcount {
         offset = skip_dns_name(packet, offset)?;
         if offset + 4 > packet.len() {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "pregunta DNS truncada"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "pregunta DNS truncada",
+            ));
         }
         offset += 4;
     }
@@ -465,7 +485,10 @@ fn parse_dns_response(packet: &[u8], expected_type: u16) -> Result<(Vec<IpAddr>,
     for _ in 0..ancount {
         offset = skip_dns_name(packet, offset)?;
         if offset + 10 > packet.len() {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "registro DNS truncado"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "registro DNS truncado",
+            ));
         }
         let rtype = u16::from_be_bytes([packet[offset], packet[offset + 1]]);
         let rclass = u16::from_be_bytes([packet[offset + 2], packet[offset + 3]]);
@@ -478,7 +501,10 @@ fn parse_dns_response(packet: &[u8], expected_type: u16) -> Result<(Vec<IpAddr>,
         let rdlength = u16::from_be_bytes([packet[offset + 8], packet[offset + 9]]) as usize;
         offset += 10;
         if offset + rdlength > packet.len() {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "rdata DNS truncado"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "rdata DNS truncado",
+            ));
         }
         let rdata = &packet[offset..offset + rdlength];
         offset += rdlength;
@@ -530,14 +556,16 @@ mod tests {
 
     #[test]
     fn validates_doh_and_proxy_configuration() {
-        assert!(configure(NetworkConfig {
-            proxy: ProxyMode::System,
-            doh: DohProvider::Custom {
-                url: "http://insecure.example/dns-query".into(),
-                bootstrap_ips: vec![],
-            },
-        })
-        .is_err());
+        assert!(
+            configure(NetworkConfig {
+                proxy: ProxyMode::System,
+                doh: DohProvider::Custom {
+                    url: "http://insecure.example/dns-query".into(),
+                    bootstrap_ips: vec![],
+                },
+            })
+            .is_err()
+        );
         configure(NetworkConfig::default()).unwrap();
     }
 

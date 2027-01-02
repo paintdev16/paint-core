@@ -118,8 +118,7 @@ fn generate_cache_id() -> String {
     hex
 }
 
-static NEXT_CACHE_ID_FALLBACK: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(1);
+static NEXT_CACHE_ID_FALLBACK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 #[cfg(feature = "native-youtube")]
 static NEXT_SESSION_UID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -199,9 +198,7 @@ impl AuthenticatedClient {
         }
         cookie.set_sensitive(true);
         let page_id_raw = page_id.map(str::to_owned);
-        let page_id = page_id
-            .map(validate_page_id_header)
-            .transpose()?;
+        let page_id = page_id.map(validate_page_id_header).transpose()?;
         Ok(Self {
             client: Client {
                 http: client.http.clone(),
@@ -322,9 +319,9 @@ impl AuthenticatedClient {
     pub async fn account_channels(
         &self,
     ) -> Result<(Option<String>, Vec<AccountChannel>), AuthenticatedError> {
-        let request = self
-            .client
-            .music_request("/youtubei/v1/account/accounts_list", json!({}), &[]);
+        let request =
+            self.client
+                .music_request("/youtubei/v1/account/accounts_list", json!({}), &[]);
         let (body, _) = self
             .send_authenticated_request_with_scope(
                 request,
@@ -1244,9 +1241,7 @@ impl AuthenticatedClient {
             built.headers_mut().insert("x-goog-visitor-id", value);
             request = RequestBuilder::from_parts(self.client.http.clone(), built);
         }
-        if include_page_id
-            && let Some(page_id) = &self.page_id
-        {
+        if include_page_id && let Some(page_id) = &self.page_id {
             request = request.header("X-Goog-PageId", page_id.clone());
         }
         Ok(request)
@@ -1556,10 +1551,8 @@ impl AuthenticatedClient {
                 if let Some((key, attr_val)) = attribute.split_once('=') {
                     match key.trim().to_ascii_lowercase().as_str() {
                         "domain" => {
-                            let domain = attr_val
-                                .trim()
-                                .trim_start_matches('.')
-                                .to_ascii_lowercase();
+                            let domain =
+                                attr_val.trim().trim_start_matches('.').to_ascii_lowercase();
                             domain_allowed =
                                 domain == "youtube.com" || domain.ends_with(".youtube.com");
                         }
@@ -1635,9 +1628,7 @@ impl AuthenticatedClient {
 fn validate_page_id_header(id: &str) -> Result<HeaderValue, AuthenticatedError> {
     if id.is_empty()
         || !id.bytes().all(|byte| {
-            byte.is_ascii_digit()
-                || byte.is_ascii_alphabetic()
-                || matches!(byte, b'-' | b'_')
+            byte.is_ascii_digit() || byte.is_ascii_alphabetic() || matches!(byte, b'-' | b'_')
         })
     {
         return Err(AuthenticatedError::InvalidCredential);
@@ -1672,7 +1663,9 @@ fn highest_res_thumbnail_url(node: &Value) -> Option<String> {
         .find_map(|thumb| {
             let url = thumb["url"].as_str()?.trim();
             (url.starts_with("https://")
-                && !url.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace()))
+                && !url
+                    .bytes()
+                    .any(|b| b.is_ascii_control() || b.is_ascii_whitespace()))
             .then(|| url.to_owned())
         })
 }
@@ -1789,7 +1782,9 @@ pub(crate) fn parse_account_channels(v: &Value) -> (Option<String>, Vec<AccountC
         };
         if channel.page_id.is_some()
             && theirs
-            && !out.iter().any(|existing| existing.page_id == channel.page_id)
+            && !out
+                .iter()
+                .any(|existing| existing.page_id == channel.page_id)
         {
             out.push(channel);
         }
@@ -1965,213 +1960,215 @@ fn explicit_dislike_status(value: &Value, video_id: &str, matched_track: bool) -
     }
 }
 
-    fn is_mix_browse_fallback_error(err: &AuthenticatedError) -> bool {
-        matches!(
-            err,
-            AuthenticatedError::Request(Error::Compatibility)
-                | AuthenticatedError::Request(Error::HttpStatus(400 | 404))
-        )
+fn is_mix_browse_fallback_error(err: &AuthenticatedError) -> bool {
+    matches!(
+        err,
+        AuthenticatedError::Request(Error::Compatibility)
+            | AuthenticatedError::Request(Error::HttpStatus(400 | 404))
+    )
+}
+
+#[cfg(test)]
+mod parity_tests {
+    use super::*;
+    use crate::auth::SessionManager;
+    use crate::{ClientConfig, ClientContext};
+
+    fn test_auth(cookie: &[u8]) -> (Client, SessionManager, AuthenticatedClient) {
+        let client = Client::new(ClientConfig {
+            base_url: "https://music.youtube.com".into(),
+            context: ClientContext {
+                client_version: "1.20260707.12.00".into(),
+                language: "en".into(),
+                region: "US".into(),
+                visitor_data: None,
+            },
+            timeout: std::time::Duration::from_secs(5),
+        })
+        .unwrap();
+        let mut sessions = SessionManager::default();
+        sessions
+            .activate(
+                "acct-test",
+                SystemTime::now() + std::time::Duration::from_secs(3600),
+            )
+            .unwrap();
+        let lease = sessions.lease().unwrap();
+        let auth = AuthenticatedClient::build_for_test(&client, lease, cookie, 0, None).unwrap();
+        (client, sessions, auth)
     }
 
-    #[cfg(test)]
-    mod parity_tests {
-        use super::*;
-        use crate::auth::SessionManager;
-        use crate::{ClientConfig, ClientContext};
+    #[test]
+    fn rotate_cookies_ignores_empty_expired_max_age_and_unchanged_values() {
+        let (_c, _s, auth) = test_auth(b"SAPISID=abc; SID=123; SIDCC=old");
+        let mut headers = HeaderMap::new();
+        headers.append(
+            reqwest::header::SET_COOKIE,
+            "SIDCC=old; Domain=.youtube.com; Path=/".parse().unwrap(),
+        );
+        headers.append(
+            reqwest::header::SET_COOKIE,
+            "EMPTY=; Domain=.youtube.com; Path=/".parse().unwrap(),
+        );
+        headers.append(
+            reqwest::header::SET_COOKIE,
+            "DEAD=x; Domain=.youtube.com; Path=/; Max-Age=0"
+                .parse()
+                .unwrap(),
+        );
+        headers.append(
+            reqwest::header::SET_COOKIE,
+            "OLD=y; Domain=.youtube.com; Path=/; Expires=Wed, 01 Jan 2020 00:00:00 GMT"
+                .parse()
+                .unwrap(),
+        );
+        headers.append(
+            reqwest::header::SET_COOKIE,
+            "OTHER=z; Domain=.example.com; Path=/".parse().unwrap(),
+        );
+        assert!(!auth.rotate_cookies(&headers));
 
-        fn test_auth(cookie: &[u8]) -> (Client, SessionManager, AuthenticatedClient) {
-            let client = Client::new(ClientConfig {
-                base_url: "https://music.youtube.com".into(),
-                context: ClientContext {
-                    client_version: "1.20260707.12.00".into(),
-                    language: "en".into(),
-                    region: "US".into(),
-                    visitor_data: None,
-                },
-                timeout: std::time::Duration::from_secs(5),
-            })
-            .unwrap();
-            let mut sessions = SessionManager::default();
-            sessions
-                .activate(
-                    "acct-test",
-                    SystemTime::now() + std::time::Duration::from_secs(3600),
-                )
-                .unwrap();
-            let lease = sessions.lease().unwrap();
-            let auth = AuthenticatedClient::build_for_test(&client, lease, cookie, 0, None).unwrap();
-            (client, sessions, auth)
+        let mut fresh = HeaderMap::new();
+        fresh.append(
+            reqwest::header::SET_COOKIE,
+            "SIDCC=new; Domain=.youtube.com; Path=/; Expires=Wed, 01 Jan 2099 00:00:00 GMT"
+                .parse()
+                .unwrap(),
+        );
+        assert!(auth.rotate_cookies(&fresh));
+        let stored = auth
+            .cookie
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert!(stored.contains("SIDCC=new"));
+        assert!(!stored.contains("DEAD="));
+        assert!(!stored.contains("OLD="));
+        assert!(!stored.contains("OTHER="));
+        #[cfg(feature = "native-youtube")]
+        {
+            let rotated = auth.take_rotated_cookie().expect("updated cookie");
+            assert!(rotated.contains("SIDCC=new"));
+            assert!(auth.take_rotated_cookie().is_none());
         }
+    }
 
-        #[test]
-        fn rotate_cookies_ignores_empty_expired_max_age_and_unchanged_values() {
-            let (_c, _s, auth) = test_auth(b"SAPISID=abc; SID=123; SIDCC=old");
-            let mut headers = HeaderMap::new();
-            headers.append(
-                reqwest::header::SET_COOKIE,
-                "SIDCC=old; Domain=.youtube.com; Path=/".parse().unwrap(),
-            );
-            headers.append(
-                reqwest::header::SET_COOKIE,
-                "EMPTY=; Domain=.youtube.com; Path=/".parse().unwrap(),
-            );
-            headers.append(
-                reqwest::header::SET_COOKIE,
-                "DEAD=x; Domain=.youtube.com; Path=/; Max-Age=0".parse().unwrap(),
-            );
-            headers.append(
-                reqwest::header::SET_COOKIE,
-                "OLD=y; Domain=.youtube.com; Path=/; Expires=Wed, 01 Jan 2020 00:00:00 GMT"
-                    .parse()
-                    .unwrap(),
-            );
-            headers.append(
-                reqwest::header::SET_COOKIE,
-                "OTHER=z; Domain=.example.com; Path=/".parse().unwrap(),
-            );
-            assert!(!auth.rotate_cookies(&headers));
-
-            let mut fresh = HeaderMap::new();
-            fresh.append(
-                reqwest::header::SET_COOKIE,
-                "SIDCC=new; Domain=.youtube.com; Path=/; Expires=Wed, 01 Jan 2099 00:00:00 GMT"
-                    .parse()
-                    .unwrap(),
-            );
-            assert!(auth.rotate_cookies(&fresh));
-            let stored = auth
-                .cookie
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .to_str()
-                .unwrap()
-                .to_owned();
-            assert!(stored.contains("SIDCC=new"));
-            assert!(!stored.contains("DEAD="));
-            assert!(!stored.contains("OLD="));
-            assert!(!stored.contains("OTHER="));
-            #[cfg(feature = "native-youtube")]
-            {
-                let rotated = auth.take_rotated_cookie().expect("updated cookie");
-                assert!(rotated.contains("SIDCC=new"));
-                assert!(auth.take_rotated_cookie().is_none());
-            }
-        }
-
-        #[test]
-        fn parses_account_channels_and_switches_channel_keeping_identity() {
-            let payload = json!({
-                "actions": [{
-                    "openPopupAction": {
-                        "popup": {
-                            "multiPageMenuRenderer": {
-                                "sections": [{
-                                    "accountSectionListRenderer": {
-                                        "contents": [{
-                                            "accountItemSectionRenderer": {
-                                                "contents": [
-                                                    {
-                                                        "accountItem": {
-                                                            "accountName": {"simpleText": "Personal"},
-                                                            "channelHandle": {"simpleText": "@personal"},
-                                                            "isSelected": true,
-                                                            "serviceEndpoint": {
-                                                                "selectActiveIdentityEndpoint": {
-                                                                    "supportedTokens": [
-                                                                        {"datasyncIdToken": {"datasyncIdToken": "111||"}},
-                                                                        {"accountStateToken": {"hasChannel": true}}
-                                                                    ]
-                                                                }
-                                                            }
-                                                        }
-                                                    },
-                                                    {
-                                                        "accountItem": {
-                                                            "accountName": {"simpleText": "Brand"},
-                                                            "isSelected": false,
-                                                            "serviceEndpoint": {
-                                                                "selectActiveIdentityEndpoint": {
-                                                                    "supportedTokens": [
-                                                                        {"datasyncIdToken": {"datasyncIdToken": "222||111"}},
-                                                                        {"pageIdToken": {"pageId": "brand_42"}}
-                                                                    ]
-                                                                }
-                                                            }
-                                                        }
-                                                    },
-                                                    {
-                                                        "accountItem": {
-                                                            "accountName": {"simpleText": "Other Brand"},
-                                                            "isSelected": false,
-                                                            "serviceEndpoint": {
-                                                                "selectActiveIdentityEndpoint": {
-                                                                    "supportedTokens": [
-                                                                        {"datasyncIdToken": {"datasyncIdToken": "333||999"}},
-                                                                        {"pageIdToken": {"pageId": "brand_other"}}
-                                                                    ]
-                                                                }
+    #[test]
+    fn parses_account_channels_and_switches_channel_keeping_identity() {
+        let payload = json!({
+            "actions": [{
+                "openPopupAction": {
+                    "popup": {
+                        "multiPageMenuRenderer": {
+                            "sections": [{
+                                "accountSectionListRenderer": {
+                                    "contents": [{
+                                        "accountItemSectionRenderer": {
+                                            "contents": [
+                                                {
+                                                    "accountItem": {
+                                                        "accountName": {"simpleText": "Personal"},
+                                                        "channelHandle": {"simpleText": "@personal"},
+                                                        "isSelected": true,
+                                                        "serviceEndpoint": {
+                                                            "selectActiveIdentityEndpoint": {
+                                                                "supportedTokens": [
+                                                                    {"datasyncIdToken": {"datasyncIdToken": "111||"}},
+                                                                    {"accountStateToken": {"hasChannel": true}}
+                                                                ]
                                                             }
                                                         }
                                                     }
-                                                ]
-                                            }
-                                        }]
-                                    }
-                                }]
-                            }
-                        }
-                    }
-                }]
-            });
-            let (uid, channels) = parse_account_channels(&payload);
-            assert_eq!(uid.as_deref(), Some("111"));
-            assert_eq!(channels.len(), 2);
-            assert_eq!(channels[0].name, "Personal");
-            assert_eq!(channels[0].page_id, None);
-            assert_eq!(channels[1].name, "Brand");
-            assert_eq!(channels[1].page_id.as_deref(), Some("brand_42"));
-
-            let (_c, _s, auth) = test_auth(b"SAPISID=abc; SID=123");
-            let brand = auth.on_channel(Some("brand_42")).unwrap();
-            assert_eq!(brand.cache_id(), auth.cache_id());
-            assert_eq!(brand.page_id(), Some("brand_42"));
-            let back = brand.on_channel(None).unwrap();
-            assert_eq!(back.page_id(), None);
-        }
-
-        #[test]
-        fn parses_account_profile_from_account_menu() {
-            let menu = json!({
-                "actions": [{
-                    "openPopupAction": {
-                        "popup": {
-                            "multiPageMenuRenderer": {
-                                "header": {
-                                    "activeAccountHeaderRenderer": {
-                                        "accountName": {"runs": [{"text": "Ana Pérez"}]},
-                                        "channelHandle": {"simpleText": "@anaperez"},
-                                        "email": {"simpleText": "ana@example.com"},
-                                        "accountPhoto": {
-                                            "thumbnails": [
-                                                {"url": "https://yt3.ggpht.com/s48.jpg"},
-                                                {"url": "https://yt3.ggpht.com/s176.jpg"}
+                                                },
+                                                {
+                                                    "accountItem": {
+                                                        "accountName": {"simpleText": "Brand"},
+                                                        "isSelected": false,
+                                                        "serviceEndpoint": {
+                                                            "selectActiveIdentityEndpoint": {
+                                                                "supportedTokens": [
+                                                                    {"datasyncIdToken": {"datasyncIdToken": "222||111"}},
+                                                                    {"pageIdToken": {"pageId": "brand_42"}}
+                                                                ]
+                                                            }
+                                                        }
+                                                    }
+                                                },
+                                                {
+                                                    "accountItem": {
+                                                        "accountName": {"simpleText": "Other Brand"},
+                                                        "isSelected": false,
+                                                        "serviceEndpoint": {
+                                                            "selectActiveIdentityEndpoint": {
+                                                                "supportedTokens": [
+                                                                    {"datasyncIdToken": {"datasyncIdToken": "333||999"}},
+                                                                    {"pageIdToken": {"pageId": "brand_other"}}
+                                                                ]
+                                                            }
+                                                        }
+                                                    }
+                                                }
                                             ]
                                         }
+                                    }]
+                                }
+                            }]
+                        }
+                    }
+                }
+            }]
+        });
+        let (uid, channels) = parse_account_channels(&payload);
+        assert_eq!(uid.as_deref(), Some("111"));
+        assert_eq!(channels.len(), 2);
+        assert_eq!(channels[0].name, "Personal");
+        assert_eq!(channels[0].page_id, None);
+        assert_eq!(channels[1].name, "Brand");
+        assert_eq!(channels[1].page_id.as_deref(), Some("brand_42"));
+
+        let (_c, _s, auth) = test_auth(b"SAPISID=abc; SID=123");
+        let brand = auth.on_channel(Some("brand_42")).unwrap();
+        assert_eq!(brand.cache_id(), auth.cache_id());
+        assert_eq!(brand.page_id(), Some("brand_42"));
+        let back = brand.on_channel(None).unwrap();
+        assert_eq!(back.page_id(), None);
+    }
+
+    #[test]
+    fn parses_account_profile_from_account_menu() {
+        let menu = json!({
+            "actions": [{
+                "openPopupAction": {
+                    "popup": {
+                        "multiPageMenuRenderer": {
+                            "header": {
+                                "activeAccountHeaderRenderer": {
+                                    "accountName": {"runs": [{"text": "Ana Pérez"}]},
+                                    "channelHandle": {"simpleText": "@anaperez"},
+                                    "email": {"simpleText": "ana@example.com"},
+                                    "accountPhoto": {
+                                        "thumbnails": [
+                                            {"url": "https://yt3.ggpht.com/s48.jpg"},
+                                            {"url": "https://yt3.ggpht.com/s176.jpg"}
+                                        ]
                                     }
                                 }
                             }
                         }
                     }
-                }]
-            });
-            let profile = parse_account_profile(&menu).expect("profile");
-            assert_eq!(profile.name.as_deref(), Some("Ana Pérez"));
-            assert_eq!(profile.handle.as_deref(), Some("@anaperez"));
-            assert_eq!(profile.email.as_deref(), Some("ana@example.com"));
-            assert_eq!(
-                profile.photo_url.as_deref(),
-                Some("https://yt3.ggpht.com/s176.jpg")
-            );
-            assert!(parse_account_profile(&json!({})).is_none());
-        }
+                }
+            }]
+        });
+        let profile = parse_account_profile(&menu).expect("profile");
+        assert_eq!(profile.name.as_deref(), Some("Ana Pérez"));
+        assert_eq!(profile.handle.as_deref(), Some("@anaperez"));
+        assert_eq!(profile.email.as_deref(), Some("ana@example.com"));
+        assert_eq!(
+            profile.photo_url.as_deref(),
+            Some("https://yt3.ggpht.com/s176.jpg")
+        );
+        assert!(parse_account_profile(&json!({})).is_none());
     }
+}

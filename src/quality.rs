@@ -115,7 +115,10 @@ mod tests {
 
     #[test]
     fn infers_codecs_lossless_flags_and_average_kbps() {
-        assert_eq!(Codec::from_url("https://cdn.example.com/track.flac?sig=1"), Codec::Flac);
+        assert_eq!(
+            Codec::from_url("https://cdn.example.com/track.flac?sig=1"),
+            Codec::Flac
+        );
         assert!(Codec::Flac.lossless());
         assert!(!Codec::Aac.lossless());
         assert_eq!(Codec::from_ext("m4a"), Codec::Aac);

@@ -68,19 +68,16 @@ pub(crate) async fn resolve_stream(
     max_length: usize,
 ) -> Result<SolvedStream, TvFailure> {
     let solver = global_solver();
-    let player = solver
-        .player(client, Script::Tv)
-        .await
-        .map_err(|err| {
-            crate::android_diag(&format!(
-                "TVHTML5 vid={video_id} Script::Tv prepare failed: {}",
-                crate::native_source::sanitize_diag(&err.to_string())
-            ));
-            TvFailure {
-                error: NativeSourceError::InvalidPlayerResponse,
-                turned_away: false,
-            }
-        })?;
+    let player = solver.player(client, Script::Tv).await.map_err(|err| {
+        crate::android_diag(&format!(
+            "TVHTML5 vid={video_id} Script::Tv prepare failed: {}",
+            crate::native_source::sanitize_diag(&err.to_string())
+        ));
+        TvFailure {
+            error: NativeSourceError::InvalidPlayerResponse,
+            turned_away: false,
+        }
+    })?;
     let mut last_err = NativeSourceError::Unplayable;
     let mut last_turned_away = false;
 
@@ -180,7 +177,9 @@ pub(crate) async fn resolve_stream(
         match payload["playabilityStatus"]["status"].as_str() {
             Some("OK") => {}
             Some("LOGIN_REQUIRED") => {
-                let reason = payload["playabilityStatus"]["reason"].as_str().unwrap_or("");
+                let reason = payload["playabilityStatus"]["reason"]
+                    .as_str()
+                    .unwrap_or("");
                 crate::android_diag(&format!(
                     "TVHTML5 ({}) vid={video_id} status=LOGIN_REQUIRED reason=\"{}\" ip={ip} asked={asked_ms}ms",
                     profile.name,
@@ -191,7 +190,9 @@ pub(crate) async fn resolve_stream(
                 continue;
             }
             Some(other) => {
-                let reason = payload["playabilityStatus"]["reason"].as_str().unwrap_or("");
+                let reason = payload["playabilityStatus"]["reason"]
+                    .as_str()
+                    .unwrap_or("");
                 crate::android_diag(&format!(
                     "TVHTML5 ({}) vid={video_id} status={other} reason=\"{}\" ip={ip} asked={asked_ms}ms",
                     profile.name,
@@ -356,11 +357,14 @@ fn pre_roll_ad_seconds(resp: &Value) -> f64 {
     for s in list(&resp["adSlots"]) {
         let s = &s["adSlotRenderer"];
         if s["adSlotMetadata"]["triggerEvent"] == "SLOT_TRIGGER_EVENT_BEFORE_CONTENT" {
-            let shown = &s["fulfillmentContent"]["fulfilledLayout"]
-                ["playerBytesAdLayoutRenderer"]["renderingContent"];
+            let shown = &s["fulfillmentContent"]["fulfilledLayout"]["playerBytesAdLayoutRenderer"]
+                ["renderingContent"];
             ads.push(shown["instreamVideoAdRenderer"].clone());
             for l in list(&shown["playerBytesSequentialLayoutRenderer"]["sequentialLayouts"]) {
-                ads.push(l["playerBytesAdLayoutRenderer"]["renderingContent"]["instreamVideoAdRenderer"].clone());
+                ads.push(
+                    l["playerBytesAdLayoutRenderer"]["renderingContent"]["instreamVideoAdRenderer"]
+                        .clone(),
+                );
             }
         }
     }
@@ -403,10 +407,7 @@ mod tests {
             "LOGIN_REQUIRED",
             "Sign in to confirm you're not a bot"
         ));
-        assert!(is_tv_turned_away_reason(
-            "LOGIN_REQUIRED",
-            "Please sign in"
-        ));
+        assert!(is_tv_turned_away_reason("LOGIN_REQUIRED", "Please sign in"));
         assert!(!is_tv_turned_away_reason(
             "LOGIN_REQUIRED",
             "Sign in to confirm your age"
@@ -414,7 +415,9 @@ mod tests {
         assert!(!is_tv_turned_away_reason("UNPLAYABLE", "Video unavailable"));
         assert!(is_tv_turned_away_http(reqwest::StatusCode::UNAUTHORIZED));
         assert!(is_tv_turned_away_http(reqwest::StatusCode::FORBIDDEN));
-        assert!(is_tv_turned_away_http(reqwest::StatusCode::TOO_MANY_REQUESTS));
+        assert!(is_tv_turned_away_http(
+            reqwest::StatusCode::TOO_MANY_REQUESTS
+        ));
         assert!(!is_tv_turned_away_http(reqwest::StatusCode::NOT_FOUND));
     }
 }

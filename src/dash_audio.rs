@@ -114,7 +114,8 @@ impl DashTrack {
         let mut found = None;
         let mut encrypted = false;
         for (_, trak) in iter_boxes(init, moov.clone()).filter(|(kind, _)| kind == b"trak") {
-            let Some(stsd) = find_box_path(init, trak.clone(), &[b"mdia", b"minf", b"stbl", b"stsd"])
+            let Some(stsd) =
+                find_box_path(init, trak.clone(), &[b"mdia", b"minf", b"stbl", b"stsd"])
             else {
                 continue;
             };
@@ -133,8 +134,13 @@ impl DashTrack {
         if found.is_none() && encrypted {
             return Err("el audio DASH está cifrado".into());
         }
-        let (trak, entry) = found.ok_or_else(|| "el segmento init DASH no contiene FLAC".to_owned())?;
-        let dfla_search = entry.start.checked_add(28).filter(|&s| s <= entry.end).ok_or_else(unread)?;
+        let (trak, entry) =
+            found.ok_or_else(|| "el segmento init DASH no contiene FLAC".to_owned())?;
+        let dfla_search = entry
+            .start
+            .checked_add(28)
+            .filter(|&s| s <= entry.end)
+            .ok_or_else(unread)?;
         let own = find_box_path(init, dfla_search..entry.end, &[b"dfLa"])
             .and_then(|at| at.start.checked_add(4).and_then(|s| init.get(s..at.end)))
             .ok_or_else(unread)?;
@@ -153,7 +159,11 @@ impl DashTrack {
             return Err("formato FLAC DASH no soportado".into());
         }
         let after_times = |at: Range<usize>| {
-            let off = if init.get(at.start) == Some(&1) { 20 } else { 12 };
+            let off = if init.get(at.start) == Some(&1) {
+                20
+            } else {
+                12
+            };
             be32(&init[at], off)
         };
         let track_id = find_box_path(init, trak.clone(), &[b"tkhd"])
@@ -294,7 +304,8 @@ impl DashTrack {
                     self.default_sample_size
                 };
                 if out.start.is_none()
-                    && let Some(tfdt) = find_box_path(data, traf.clone(), &[b"tfdt"]).map(|at| &data[at])
+                    && let Some(tfdt) =
+                        find_box_path(data, traf.clone(), &[b"tfdt"]).map(|at| &data[at])
                 {
                     out.start = if tfdt.first() == Some(&1) {
                         be64(tfdt, 4)
@@ -321,7 +332,8 @@ impl DashTrack {
                         row += 4;
                     }
                     let wide = 4 * (said & 0xf00).count_ones() as usize;
-                    let size_at = (said & 0x200 != 0).then_some(if said & 0x100 != 0 { 4 } else { 0 });
+                    let size_at =
+                        (said & 0x200 != 0).then_some(if said & 0x100 != 0 { 4 } else { 0 });
                     for _ in 0..count {
                         let size = size_at
                             .map_or(Some(default_size), |at| be32(run, row + at))
@@ -332,7 +344,9 @@ impl DashTrack {
                         let samples = data
                             .get(from..frame_end)
                             .and_then(|f| self.validate_frame_header(f))
-                            .ok_or_else(|| "el segmento DASH no coincide con su init FLAC".to_owned())?;
+                            .ok_or_else(|| {
+                                "el segmento DASH no coincide con su init FLAC".to_owned()
+                            })?;
                         out.frames.push((from..frame_end, samples));
                         out.samples = out.samples.saturating_add(u64::from(samples));
                         next = Some(frame_end);
@@ -680,12 +694,16 @@ pub(crate) fn parse_manifest(
         for rep in set.children_named("Representation") {
             let said = |name: &str| rep.attr(name).or_else(|| set.attr(name));
             let is_flac = said("codecs").is_some_and(|c| c.trim().eq_ignore_ascii_case("flac"));
-            let is_mp4 = said("mimeType")
-                .is_none_or(|m| m.trim().eq_ignore_ascii_case("audio/mp4"));
+            let is_mp4 =
+                said("mimeType").is_none_or(|m| m.trim().eq_ignore_ascii_case("audio/mp4"));
             if !is_flac || !is_mp4 {
                 continue;
             }
-            let num = |name: &str| said(name).and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0);
+            let num = |name: &str| {
+                said(name)
+                    .and_then(|v| v.trim().parse::<u64>().ok())
+                    .unwrap_or(0)
+            };
             let quality = (num("bandwidth"), num("audioSamplingRate"));
             if best.is_none_or(|(b, ..)| quality > b) {
                 best = Some((quality, set, rep));
@@ -723,7 +741,9 @@ pub(crate) fn parse_manifest(
     let first_num = said("startNumber").map_or(Ok(1), parse_u64)?;
     let time_attr = |node: &XmlNode, name: &str| {
         node.attr(name)
-            .map(|d| parse_iso_duration_nanos(d).ok_or_else(|| "duración ISO DASH inválida".to_owned()))
+            .map(|d| {
+                parse_iso_duration_nanos(d).ok_or_else(|| "duración ISO DASH inválida".to_owned())
+            })
             .transpose()
     };
     let total_nanos = match time_attr(period, "duration")? {
@@ -731,8 +751,11 @@ pub(crate) fn parse_manifest(
         None => {
             let start = time_attr(period, "start")?.unwrap_or(0);
             let end = time_attr(&mpd, "mediaPresentationDuration")?;
-            end.map(|e| e.checked_sub(start).ok_or_else(|| "Period DASH inválido".to_owned()))
-                .transpose()?
+            end.map(|e| {
+                e.checked_sub(start)
+                    .ok_or_else(|| "Period DASH inválido".to_owned())
+            })
+            .transpose()?
         }
     };
 
@@ -862,7 +885,11 @@ pub(crate) fn parse_manifest(
     if init_tpl.iter().any(|p| !matches!(p, TemplatePart::Text(_))) {
         return Err("initialization DASH no puede variar por segmento".into());
     }
-    if times.len() > 1 && !media_tpl.iter().any(|p| !matches!(p, TemplatePart::Text(_))) {
+    if times.len() > 1
+        && !media_tpl
+            .iter()
+            .any(|p| !matches!(p, TemplatePart::Text(_)))
+    {
         return Err("todos los segmentos DASH apuntan a la misma URL".into());
     }
 
@@ -1260,11 +1287,15 @@ fn is_whole_flac_frame(frame: &[u8]) -> bool {
 }
 
 fn be32(bytes: &[u8], off: usize) -> Option<u32> {
-    Some(u32::from_be_bytes(bytes.get(off..off + 4)?.try_into().ok()?))
+    Some(u32::from_be_bytes(
+        bytes.get(off..off + 4)?.try_into().ok()?,
+    ))
 }
 
 fn be64(bytes: &[u8], off: usize) -> Option<u64> {
-    Some(u64::from_be_bytes(bytes.get(off..off + 8)?.try_into().ok()?))
+    Some(u64::from_be_bytes(
+        bytes.get(off..off + 8)?.try_into().ok()?,
+    ))
 }
 
 fn iter_boxes(bytes: &[u8], within: Range<usize>) -> impl Iterator<Item = ([u8; 4], Range<usize>)> {
@@ -1278,7 +1309,9 @@ fn iter_boxes(bytes: &[u8], within: Range<usize>) -> impl Iterator<Item = ([u8; 
             1 => (16usize, usize::try_from(be64(slice, at + 8)?).ok()?),
             n => (8usize, n as usize),
         };
-        let end = at.checked_add(size).filter(|&e| size >= head && e <= slice.len())?;
+        let end = at
+            .checked_add(size)
+            .filter(|&e| size >= head && e <= slice.len())?;
         let body = at + head..end;
         at = end;
         Some((kind, body))
@@ -1301,8 +1334,12 @@ mod tests {
     fn parses_iso_duration_and_templates() {
         assert_eq!(parse_iso_duration_nanos("PT3M45.5S"), Some(225_500_000_000));
         assert!(parse_iso_duration_nanos("P1M").is_none());
-        let parts = parse_template("seg-$RepresentationID$-$Number%04d$.m4s", "flac", Some("960"))
-            .unwrap();
+        let parts = parse_template(
+            "seg-$RepresentationID$-$Number%04d$.m4s",
+            "flac",
+            Some("960"),
+        )
+        .unwrap();
         assert_eq!(fill_template(&parts, 7, 0), "seg-flac-0007.m4s");
     }
 
@@ -1321,9 +1358,15 @@ mod tests {
 </MPD>"#;
         let base = Url::parse("https://cdn.example.com/track/manifest.mpd").unwrap();
         let parsed = parse_manifest(mpd, &base, &|u| u.scheme() == "https").expect("valid MPD");
-        assert_eq!(parsed.init.as_str(), "https://cdn.example.com/track/init.mp4");
+        assert_eq!(
+            parsed.init.as_str(),
+            "https://cdn.example.com/track/init.mp4"
+        );
         assert_eq!(parsed.segments.len(), 3);
-        assert_eq!(parsed.segments[2].1.as_str(), "https://cdn.example.com/track/seg-3.m4s");
+        assert_eq!(
+            parsed.segments[2].1.as_str(),
+            "https://cdn.example.com/track/seg-3.m4s"
+        );
 
         // Rejects DTD, dynamic live MPD, ContentProtection, and forbidden segment hosts.
         assert!(parse_manifest("<!DOCTYPE foo><MPD/>", &base, &|_| true).is_err());

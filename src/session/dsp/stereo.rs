@@ -98,7 +98,10 @@ impl Coefs {
         let g_lo = 10f64.powf(lo_db / 20.0);
         let g_hi = 1.0 - 10f64.powf(hi_db / 20.0);
         let cut_hi = cut * 2f64.powf((lo_db - 20.0 * g_hi.log10()) / 12.0);
-        let (x_lo, x_hi) = ((-2.0 * PI * cut / rate).exp(), (-2.0 * PI * cut_hi / rate).exp());
+        let (x_lo, x_hi) = (
+            (-2.0 * PI * cut / rate).exp(),
+            (-2.0 * PI * cut_hi / rate).exp(),
+        );
         Self {
             a0_lo: g_lo * (1.0 - x_lo),
             b1_lo: x_lo,
@@ -176,7 +179,11 @@ impl Stereo {
 
     fn targets(&self) -> (f32, f32, f32) {
         (
-            if self.want.crossfeed == Crossfeed::Off { 0.0 } else { 1.0 },
+            if self.want.crossfeed == Crossfeed::Off {
+                0.0
+            } else {
+                1.0
+            },
             if self.want.mono { 1.0 } else { 0.0 },
             f32::from(self.want.balance) / 100.0,
         )
@@ -228,7 +235,8 @@ impl Stereo {
                 let own = if ch == 0 { l } else { r };
                 let other = if ch == 0 { r } else { l };
                 let lo = c.a0_lo * other + c.b1_lo * self.delays.lo[ch];
-                let hi = c.a0_hi * own + c.a1_hi * self.delays.last[ch] + c.b1_hi * self.delays.hi[ch];
+                let hi =
+                    c.a0_hi * own + c.a1_hi * self.delays.last[ch] + c.b1_hi * self.delays.hi[ch];
                 self.delays.lo[ch] = if lo.abs() < 1e-20 { 0.0 } else { lo };
                 self.delays.hi[ch] = if hi.abs() < 1e-20 { 0.0 } else { hi };
                 self.delays.last[ch] = own;

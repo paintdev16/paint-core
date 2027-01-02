@@ -68,10 +68,7 @@ pub fn classify_section(
             match &item.row.hit {
                 SuggestionHit::Track(track) => {
                     tracks += 1;
-                    if track
-                        .suggestion_details
-                        .as_ref()
-                        .and_then(|d| d.kind)
+                    if track.suggestion_details.as_ref().and_then(|d| d.kind)
                         == Some(crate::SuggestedTrackKind::Video)
                     {
                         videos += 1;

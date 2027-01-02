@@ -26,8 +26,10 @@ impl BassParams {
         let amount = u32::from(amount.min(100));
         let now = self.0.load(Ordering::Relaxed);
         if anew || (now & 0x7f) != amount {
-            self.0
-                .store(amount | (!now & ANEW) | (over_ms.min(0xffff) << 16), Ordering::Relaxed);
+            self.0.store(
+                amount | (!now & ANEW) | (over_ms.min(0xffff) << 16),
+                Ordering::Relaxed,
+            );
         }
     }
 
@@ -121,7 +123,8 @@ impl Bass {
         if self.at == 0 {
             if self.step < self.steps {
                 self.step += 1;
-                self.db = self.from + (self.target - self.from) * (f64::from(self.step) / f64::from(self.steps));
+                self.db = self.from
+                    + (self.target - self.from) * (f64::from(self.step) / f64::from(self.steps));
                 self.design();
             } else if self.db == 0.0 && self.state.iter().flatten().all(|d| d.abs() < 1e-7) {
                 self.state.fill([0.0; 2]);
@@ -156,7 +159,11 @@ mod tests {
                 let s = (n as f32 * std::f32::consts::TAU * hz / rate as f32).sin() * 0.25;
                 let mut frame = [s, s];
                 assert!(bass.process(&mut frame));
-                if n > rate / 2 { acc.max(frame[0].abs()) } else { acc }
+                if n > rate / 2 {
+                    acc.max(frame[0].abs())
+                } else {
+                    acc
+                }
             });
             20.0 * (peak / 0.25).log10()
         };

@@ -457,7 +457,9 @@ mod tests {
         assert_eq!(songs.hits.len(), 2);
 
         let videos = parse_catalog_search(&bytes, SearchCategory::Videos).unwrap();
-        assert!(matches!(&videos.hits[..], [SuggestionHit::Track(track)] if track.video_id == "omvTrack001"));
+        assert!(
+            matches!(&videos.hits[..], [SuggestionHit::Track(track)] if track.video_id == "omvTrack001")
+        );
     }
 
     #[test]
