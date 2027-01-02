@@ -729,8 +729,16 @@ impl DownloadManager {
         }
 
         let mut attempt = 0u32;
+        #[allow(unused_mut)]
+        let mut force_auth = false;
+        #[allow(unused_mut, unused_variables)]
+        let mut auth_fallback_used = false;
         loop {
-            match self.execute_once(&media_id).await {
+            let mut attempt_used_auth = force_auth;
+            match self
+                .execute_once(&media_id, force_auth, &mut attempt_used_auth)
+                .await
+            {
                 Ok(item) => {
                     {
                         let mut st = self
@@ -748,6 +756,13 @@ impl DownloadManager {
                         st.speeds.insert(media_id.clone(), 0);
                     }
                     let _ = self.persist_current();
+                    #[cfg(feature = "native-youtube")]
+                    if auth_fallback_used {
+                        crate::android_diag(&format!(
+                            "download_ok vid={media_id} via=auth_fallback bytes={}",
+                            item.bytes
+                        ));
+                    }
                     self.emit(DownloadEvent::Completed {
                         media_id: media_id.clone(),
                         bytes: item.bytes,
@@ -756,6 +771,57 @@ impl DownloadManager {
                     return;
                 }
                 Err(OfflineMediaError::Cancelled) => {
+                    return;
+                }
+                #[cfg(feature = "native-youtube")]
+                Err(OfflineMediaError::HttpStatus(403))
+                    if !auth_fallback_used
+                        && !attempt_used_auth
+                        && self.youtube_id(&media_id).is_some() =>
+                {
+                    auth_fallback_used = true;
+                    let vid = self.youtube_id(&media_id).unwrap_or_default();
+                    let auth = self
+                        .auth
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone();
+                    crate::native_source::invalidate_download_stream(&vid, auth.as_deref()).await;
+                    if auth.as_ref().is_some_and(|c| c.stream_cache_scope().is_ok()) {
+                        force_auth = true;
+                        let _ = fs::remove_file(self.store.part_path(&media_id));
+                        self.clear_completed_ranges(&media_id);
+                        crate::android_diag(&format!(
+                            "download 403 vid={vid}; retrying with authenticated client"
+                        ));
+                        self.set_state(&media_id, DownloadState::Retrying);
+                        continue;
+                    }
+                    crate::android_diag(&format!(
+                        "download_fail vid={vid} kind=http_status status=403 auth_fallback=unavailable"
+                    ));
+                    let error = OfflineMediaError::HttpStatus(403);
+                    let kind = error_kind(&error).to_owned();
+                    let message = error.to_string();
+                    {
+                        let mut st = self
+                            .state
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if let Some(entry) = st.entries.get_mut(&media_id) {
+                            entry.state = DownloadState::Failed;
+                            entry.error_kind = Some(kind.clone());
+                            entry.error_message = Some(message.clone());
+                        }
+                        st.speeds.insert(media_id.clone(), 0);
+                    }
+                    let _ = self.persist_current();
+                    self.emit(DownloadEvent::Failed {
+                        media_id: media_id.clone(),
+                        error_kind: kind,
+                        message,
+                    });
+                    self.publish();
                     return;
                 }
                 Err(error) if is_retryable(&error) && attempt < self.config.max_retries => {
@@ -790,8 +856,25 @@ impl DownloadManager {
                     }
                 }
                 Err(error) => {
+                    #[cfg(feature = "native-youtube")]
+                    if matches!(error, OfflineMediaError::HttpStatus(403))
+                        && let Some(vid) = self.youtube_id(&media_id)
+                    {
+                        let auth = self
+                            .auth
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .clone();
+                        crate::native_source::invalidate_download_stream(&vid, auth.as_deref())
+                            .await;
+                    }
                     let kind = error_kind(&error).to_owned();
                     let message = error.to_string();
+                    #[cfg(feature = "native-youtube")]
+                    crate::android_diag(&format!(
+                        "download_fail vid={media_id} kind={kind} attempts={attempt} force_auth={force_auth} err={}",
+                        crate::native_source::sanitize_diag(&message)
+                    ));
                     {
                         let mut st = self
                             .state
@@ -817,7 +900,25 @@ impl DownloadManager {
         }
     }
 
-    async fn execute_once(&self, media_id: &str) -> Result<OfflineMediaItem, OfflineMediaError> {
+    #[cfg(feature = "native-youtube")]
+    fn youtube_id(&self, media_id: &str) -> Option<String> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entries
+            .get(media_id)
+            .and_then(|e| match &e.source {
+                DownloadSource::YouTubeMusic { video_id, .. } => Some(video_id.clone()),
+                _ => None,
+            })
+    }
+
+    async fn execute_once(
+        &self,
+        media_id: &str,
+        #[allow(unused_variables)] force_auth: bool,
+        #[allow(unused_variables)] used_auth_out: &mut bool,
+    ) -> Result<OfflineMediaItem, OfflineMediaError> {
         let entry = self
             .state
             .lock()
@@ -828,6 +929,13 @@ impl DownloadManager {
             .ok_or(OfflineMediaError::Cancelled)?;
 
         self.set_state(media_id, DownloadState::Resolving);
+
+        #[cfg(feature = "native-youtube")]
+        let is_youtube = matches!(entry.source, DownloadSource::YouTubeMusic { .. });
+        #[cfg(not(feature = "native-youtube"))]
+        let is_youtube = false;
+        let part_path = self.store.part_path(media_id);
+        let available = self.store.available_bytes(media_id);
 
         #[allow(unused_variables)]
         let (http, initial_url, mut total_bytes, mut content_type, refresher): (
@@ -854,20 +962,62 @@ impl DownloadManager {
                 preferred_codec,
                 allow_opus,
             } => {
+                // Reuse complete progressive streams already cached during playback.
+                if !force_auth
+                    && let Some((cached_header, cached_bytes)) = crate::audio_cache::get(video_id)
+                {
+                    let len = cached_bytes.len() as u64;
+                    let codec_ok = allow_opus || cached_header.codec == "aac";
+                    if codec_ok
+                        && len > 0
+                        && len <= self.config.max_file_bytes
+                        && len <= available
+                    {
+                        let ct = if cached_header.codec == "opus" {
+                            "audio/webm"
+                        } else {
+                            "audio/mp4"
+                        };
+                        if let Ok(mut file) = OpenOptions::new()
+                            .create(true)
+                            .write(true)
+                            .truncate(true)
+                            .open(&part_path)
+                        {
+                            if file.write_all(&cached_bytes).is_ok() && file.sync_all().is_ok() {
+                                drop(file);
+                                self.set_state(media_id, DownloadState::Verifying);
+                                crate::android_diag(&format!(
+                                    "download_cache_hit vid={video_id} codec={} bytes={len}",
+                                    cached_header.codec
+                                ));
+                                return self.store.commit_part(
+                                    media_id,
+                                    &part_path,
+                                    Some(len),
+                                    Some(ct.to_owned()),
+                                    entry.automatic,
+                                );
+                            }
+                        }
+                    }
+                }
                 let auth = self
                     .auth
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .clone();
-                let resolved = crate::native_source::resolve_download_source(
+                let resolved = crate::native_source::resolve_download_source_with_mode(
                     video_id,
                     quality,
                     preferred_codec,
                     allow_opus,
                     auth,
+                    force_auth,
                 )
                 .await
                 .map_err(map_native_source_error)?;
+                *used_auth_out = resolved.used_auth;
                 (
                     resolved.client,
                     resolved.url,
@@ -882,8 +1032,6 @@ impl DownloadManager {
             return Err(OfflineMediaError::Cancelled);
         }
 
-        let part_path = self.store.part_path(media_id);
-        let available = self.store.available_bytes(media_id);
         if let Some(total) = total_bytes {
             if total > self.config.max_file_bytes {
                 return Err(OfflineMediaError::LimitExceeded);
@@ -897,6 +1045,18 @@ impl DownloadManager {
         }
 
         let mut completed = entry.completed_ranges.clone();
+        // Reset partial file if switching source/client yielded a different stream size or type.
+        if (entry.total_bytes.is_some()
+            && total_bytes.is_some()
+            && entry.total_bytes != total_bytes)
+            || (entry.content_type.is_some()
+                && content_type.is_some()
+                && entry.content_type != content_type)
+        {
+            let _ = fs::remove_file(&part_path);
+            self.clear_completed_ranges(media_id);
+            completed.clear();
+        }
         if let Ok(meta) = fs::metadata(&part_path) {
             let file_len = meta.len();
             if completed.is_empty() && file_len > 0 && entry.downloaded_bytes > 0 {
@@ -1126,10 +1286,7 @@ impl DownloadManager {
                 return Err(OfflineMediaError::Corrupt);
             }
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
-                return Err(OfflineMediaError::AuthRequired(format!(
-                    "HTTP {}",
-                    status.as_u16()
-                )));
+                return Err(map_media_http_error(is_youtube, status));
             }
             StatusCode::NOT_FOUND | StatusCode::GONE => {
                 return Err(OfflineMediaError::Unavailable(format!(
@@ -1274,10 +1431,7 @@ impl DownloadManager {
                                     }
                                 }
                                 StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
-                                    break Err(OfflineMediaError::AuthRequired(format!(
-                                        "HTTP {}",
-                                        status.as_u16()
-                                    )));
+                                    break Err(map_media_http_error(is_youtube, status));
                                 }
                                 StatusCode::NOT_FOUND | StatusCode::GONE => {
                                     break Err(OfflineMediaError::Unavailable(format!(
@@ -2021,6 +2175,14 @@ fn parse_content_range(header: &str) -> Result<(u64, u64, Option<u64>), OfflineM
         Some(total_part.parse().map_err(|_| OfflineMediaError::Corrupt)?)
     };
     Ok((start, end, total))
+}
+
+fn map_media_http_error(is_youtube: bool, status: StatusCode) -> OfflineMediaError {
+    if is_youtube && status == StatusCode::FORBIDDEN {
+        OfflineMediaError::HttpStatus(status.as_u16())
+    } else {
+        OfflineMediaError::AuthRequired(format!("HTTP {}", status.as_u16()))
+    }
 }
 
 fn is_retryable(error: &OfflineMediaError) -> bool {

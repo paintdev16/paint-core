@@ -589,3 +589,19 @@ fn pending_chunks_and_range_merging_handle_gaps_without_overlaps() {
     assert_eq!(contiguous_prefix(&ranges), 4_000);
     assert_eq!(pending_chunks(10_000, &ranges, 3_000), vec![(4_000, 6_999), (7_000, 7_999)]);
 }
+
+#[test]
+fn maps_youtube_403_to_http_status_instead_of_auth_required() {
+    assert!(matches!(
+        map_media_http_error(true, StatusCode::FORBIDDEN),
+        OfflineMediaError::HttpStatus(403)
+    ));
+    assert!(matches!(
+        map_media_http_error(true, StatusCode::UNAUTHORIZED),
+        OfflineMediaError::AuthRequired(ref msg) if msg == "HTTP 401"
+    ));
+    assert!(matches!(
+        map_media_http_error(false, StatusCode::FORBIDDEN),
+        OfflineMediaError::AuthRequired(ref msg) if msg == "HTTP 403"
+    ));
+}

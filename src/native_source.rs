@@ -1115,8 +1115,41 @@ pub(crate) struct ResolvedDownloadSource {
     pub(crate) length: u64,
     pub(crate) content_type: &'static str,
     pub(crate) refresher: crate::native_range::UrlRefresher,
+    pub(crate) used_auth: bool,
 }
 
+fn usable_download_auth(
+    auth: Option<std::sync::Arc<crate::AuthenticatedClient>>,
+    video_id: &str,
+) -> Option<std::sync::Arc<crate::AuthenticatedClient>> {
+    match auth {
+        Some(client) => match client.stream_cache_scope() {
+            Ok(_) => Some(client),
+            Err(_) => {
+                crate::android_diag(&format!(
+                    "download auth lease expired vid={video_id}; degrading to anonymous"
+                ));
+                None
+            }
+        },
+        None => None,
+    }
+}
+
+pub(crate) async fn invalidate_download_stream(
+    video_id: &str,
+    auth: Option<&crate::AuthenticatedClient>,
+) {
+    invalidate_cached_stream(video_id, &None).await;
+    if let Some(client) = auth
+        && let Ok(scope) = stream_scope(Some(client))
+    {
+        invalidate_cached_stream(video_id, &scope).await;
+    }
+    crate::network::reset_clients();
+}
+
+#[allow(dead_code)]
 pub(crate) async fn resolve_download_source(
     video_id: &str,
     quality: AudioQuality,
@@ -1124,9 +1157,38 @@ pub(crate) async fn resolve_download_source(
     allow_opus: bool,
     auth: Option<std::sync::Arc<crate::AuthenticatedClient>>,
 ) -> Result<ResolvedDownloadSource, NativeSourceError> {
+    resolve_download_source_with_mode(video_id, quality, preferred_codec, allow_opus, auth, false)
+        .await
+}
+
+pub(crate) async fn resolve_download_source_with_mode(
+    video_id: &str,
+    quality: AudioQuality,
+    preferred_codec: Option<AudioCodec>,
+    allow_opus: bool,
+    auth: Option<std::sync::Arc<crate::AuthenticatedClient>>,
+    force_auth: bool,
+) -> Result<ResolvedDownloadSource, NativeSourceError> {
+    let valid_auth = usable_download_auth(auth, video_id);
+    if force_auth && valid_auth.is_none() {
+        return Err(NativeSourceError::LoginRequired);
+    }
+
     let (client, source, used_auth) = resolve_stream_with_retry(|| {
-        let auth = auth.clone();
+        let auth = valid_auth.clone();
         async move {
+            if force_auth {
+                let auth_client = auth.as_deref().ok_or(NativeSourceError::LoginRequired)?;
+                let (client, src) = resolve_format_with_codec_fallback(
+                    video_id,
+                    quality,
+                    preferred_codec,
+                    allow_opus,
+                    Some(auth_client),
+                )
+                .await?;
+                return Ok((client, src, true));
+            }
             match resolve_format_with_codec_fallback(
                 video_id,
                 quality,
@@ -1137,7 +1199,11 @@ pub(crate) async fn resolve_download_source(
             .await
             {
                 Ok((client, src)) => Ok((client, src, false)),
-                Err(error) if auth.is_some() && should_try_authenticated(&error) => {
+                Err(error)
+                    if auth.is_some()
+                        && (should_try_authenticated(&error)
+                            || matches!(error, NativeSourceError::Http(StatusCode::FORBIDDEN))) =>
+                {
                     let (client, src) = resolve_format_with_codec_fallback(
                         video_id,
                         quality,
@@ -1152,7 +1218,13 @@ pub(crate) async fn resolve_download_source(
             }
         }
     })
-    .await?;
+    .await
+    .inspect_err(|err| {
+        crate::android_diag(&format!(
+            "download_resolve fail vid={video_id} force_auth={force_auth} err={}",
+            sanitize_diag(&err.to_string())
+        ));
+    })?;
 
     if source.codec != AudioCodec::Aac && !allow_opus {
         return Err(NativeSourceError::UnsupportedCodec(source.codec));
@@ -1165,11 +1237,14 @@ pub(crate) async fn resolve_download_source(
     let refresh_id = video_id.to_owned();
     let refresh_codec = Some(source.codec);
     let refresh_length = source.length;
-    let refresh_auth = used_auth.then_some(auth).flatten();
-    let refresher: crate::native_range::UrlRefresher = std::sync::Arc::new(move |_| {
+    let refresh_auth = used_auth.then_some(valid_auth).flatten();
+    let refresher: crate::native_range::UrlRefresher = std::sync::Arc::new(move |kind| {
         let id = refresh_id.clone();
         let auth = refresh_auth.clone();
         Box::pin(async move {
+            if kind == std::io::ErrorKind::PermissionDenied {
+                crate::network::reset_clients();
+            }
             let scope = stream_scope(auth.as_deref()).ok()?;
             invalidate_cached_stream(&id, &scope).await;
             resolve_format_with_limit(&id, quality, refresh_codec, STREAM_LIMIT, auth.as_deref())
@@ -1188,6 +1263,7 @@ pub(crate) async fn resolve_download_source(
         length: source.length as u64,
         content_type,
         refresher,
+        used_auth,
     })
 }
 
@@ -2469,5 +2545,39 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(refreshed.as_deref(), Some("vis_new"));
+    }
+
+    #[test]
+    fn expired_session_lease_degrades_download_auth_to_anonymous() {
+        let mut sessions = crate::auth::SessionManager::default();
+        sessions
+            .activate("acc-expired", SystemTime::now() + Duration::from_secs(600))
+            .unwrap();
+        let lease = sessions.lease().unwrap();
+        let client = crate::Client::new(crate::ClientConfig {
+            base_url: "https://music.youtube.com".into(),
+            context: crate::ClientContext {
+                client_version: "1.20260707.12.00".into(),
+                language: "en".into(),
+                region: "US".into(),
+                visitor_data: None,
+            },
+            timeout: Duration::from_secs(5),
+        })
+        .unwrap();
+        let auth = std::sync::Arc::new(
+            crate::AuthenticatedClient::build_for_test(
+                &client,
+                lease,
+                b"SAPISID=abc; SID=123",
+                0,
+                None,
+            )
+            .unwrap(),
+        );
+        assert!(usable_download_auth(Some(std::sync::Arc::clone(&auth)), "dQw4w9WgXcQ").is_some());
+
+        sessions.sign_out();
+        assert!(usable_download_auth(Some(auth), "dQw4w9WgXcQ").is_none());
     }
 }
